@@ -28,7 +28,7 @@ DOCUMENTED_NORMALIZATION_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "strip_bidi_and_invisible_controls",
-        "Remove Bidi formatting marks (LRM/RLM/LRE/RLE/PDF/LRI/RLI/FSI/PDI/ALM), BOM, and soft hyphens without reversing logical word order.",
+        "Preserve U+200B (Zero Width Space) as a search-token boundary (mapped to space during whitespace collapse) while stripping directional formatting marks (LRM/RLM/LRE/RLE/PDF/LRI/RLI/FSI/PDI/ALM), ZWNJ/ZWJ (U+200C/U+200D), BOM (U+FEFF), and soft hyphens (U+00AD) without reversing logical word order.",
     ),
     (
         "strip_diacritics_and_tatweel",
@@ -44,18 +44,18 @@ DOCUMENTED_NORMALIZATION_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "collapse_whitespace",
-        "Collapse runs of Unicode whitespace (including NBSP U+00A0 and thin spaces) to single ASCII space and strip ends.",
+        "Collapse runs of Unicode whitespace (including NBSP U+00A0, thin spaces, and Zero Width Space U+200B) to single ASCII space and strip ends.",
     ),
 )
 
-# Bidi controls and zero-width invisible format characters
-_BIDI_AND_INVISIBLE_RE = re.compile(r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+# Bidi controls and zero-width invisible format characters (excluding U+200B ZWSP, which marks token boundaries)
+_BIDI_AND_INVISIBLE_RE = re.compile(r"[\u00ad\u061c\u200c-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 # Arabic tashkeel / harakat / honorific & Quranic combining marks + Tatweel
 _DIACRITICS_AND_TATWEEL_RE = re.compile(r"[\u0610-\u061a\u0640\u064b-\u065f\u0670\u06d6-\u06ed]")
 
-# Whitespace including NBSP, thin/hair/ideographic spaces, newlines, tabs
-_WHITESPACE_RE = re.compile(r"[\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+")
+# Whitespace including NBSP, ZWSP (U+200B), thin/hair/ideographic spaces, newlines, tabs
+_WHITESPACE_RE = re.compile(r"[\s\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+")
 
 _CHAR_TRANSLATION = str.maketrans(
     {
@@ -129,13 +129,13 @@ class DualTrackText(BaseModel):
 
 def _normalize_presentation_forms(text: str) -> str:
     """Convert Arabic Presentation Forms-A/B into canonical logical Arabic letters cleanly."""
-    if not any("\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufeff" for ch in text):
+    if not any("\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufefe" for ch in text):
         return text
     out: list[str] = []
     for ch in text:
         if ch in ("\ufd3e", "\ufd3f"):
             out.append(ch)
-        elif "\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufeff":
+        elif "\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufefe":
             out.append(unicodedata.normalize("NFKC", ch))
         else:
             out.append(ch)

@@ -147,3 +147,22 @@ def test_arabic_punctuation_combining_and_whitespace_edge_cases() -> None:
     composed = "أحكام إنهاء"
     assert normalize_arabic_search(decomposed) == normalize_arabic_search(composed)
     assert not re.search(r"\s{2,}", normalize_arabic_search("  كلمة   أخرى  "))
+
+
+def test_zwsp_preserves_arabic_legal_negation_and_token_boundaries() -> None:
+    # F-09 regression: U+200B between Arabic negation and verb must not fuse tokens
+    raw = "لا\u200bيجوز فصل العامل"
+    dual = create_dual_track_text(raw)
+    assert dual.text == raw
+    assert dual.normalized_text == "لا يجوز فصل العامل"
+    assert normalize_arabic_search(dual.normalized_text) == dual.normalized_text
+
+    # Mixed directional controls + ZWSP + numeric/English values + Extended Arabic-Indic digits
+    mixed = "\u200fلا\u200bيقل عن ۱۲۰۰ درهم (AED 1,200.50) وفق\u200bالمادة\u200e ۵۱(۲)"
+    assert normalize_arabic_search(mixed) == "لا يقل عن 1200 درهم (AED 1,200.50) وفق الماده 51(2)"
+
+    # Decomposed Hamza / Shadda + ZWSP idempotence
+    decomposed_zwsp = "لَمْ\u200bيَلْتَزِمْ\u200bا\u0654حْكَامَ"
+    norm = normalize_arabic_search(decomposed_zwsp)
+    assert norm == "لم يلتزم احكام"
+    assert normalize_arabic_search(norm) == norm

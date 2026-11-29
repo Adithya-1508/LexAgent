@@ -343,3 +343,216 @@ def test_two_column_pdf_reading_order_and_mojibake_suspicion() -> None:
     assert multi_bundle.articles[0].page_start == 1
     assert multi_bundle.articles[1].page_start == 2
     assert multi_bundle.articles[0].extraction_fidelity_score is None
+
+
+def _make_inline_image_pdf_bytes() -> bytes:
+    """Build a valid PDF with a displayed inline image (BI ... ID ... EI) and zero XRef images."""
+    stream = b"q 100 0 0 100 10 10 cm\nBI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q\n"
+    raw = (
+        b"%PDF-1.4\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >> endobj\n"
+        + f"4 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+        + stream
+        + b"endstream endobj\n"
+        b"xref\n0 5\n0000000000 65535 f \n"
+        b"0000000010 00000 n \n"
+        b"0000000060 00000 n \n"
+        b"0000000117 00000 n \n"
+        b"0000000202 00000 n \n"
+        b"trailer << /Size 5 /Root 1 0 R >>\nstartxref\n310\n%%EOF\n"
+    )
+    return raw
+
+
+def test_f01_multipage_pdf_preserves_continuation_negations_money_and_page_ranges() -> None:
+    two_page_pdf = _make_pdf_bytes(
+        [
+            "Article 1\nThe employer shall",
+            "not deduct AED 1,500.50.\nArticle 2\nSubsequent text.",
+        ]
+    )
+    b2 = extract_pdf_bytes(
+        two_page_pdf,
+        source_id="TEST_F01_2P",
+        document_id="DOC_F01_2P",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+    assert [(a.article_number, a.page_start, a.page_end) for a in b2.articles] == [
+        ("1", 1, 2),
+        ("2", 2, 2),
+    ]
+    assert b2.articles[0].text == "The employer shall\nnot deduct AED 1,500.50."
+    assert b2.articles[1].text == "Subsequent text."
+
+    three_page_pdf = _make_pdf_bytes(
+        [
+            "Article 51(2)\nAn expatriate worker who completes",
+            "one year of continuous service shall not",
+            "forfeit AED 21,000.00 accrued gratuity.\nArticle 52\nFinal settlement.",
+        ]
+    )
+    b3 = extract_pdf_bytes(
+        three_page_pdf,
+        source_id="TEST_F01_3P",
+        document_id="DOC_F01_3P",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+    assert [(a.article_number, a.page_start, a.page_end) for a in b3.articles] == [
+        ("51(2)", 1, 3),
+        ("52", 3, 3),
+    ]
+    assert b3.articles[0].text == (
+        "An expatriate worker who completes\n"
+        "one year of continuous service shall not\n"
+        "forfeit AED 21,000.00 accrued gratuity."
+    )
+
+    # Orphaned leading text, empty article, duplicate ID, and ambiguous heading all diagnosed
+    defect_pdf = _make_pdf_bytes(
+        [
+            "Orphaned preamble before any article.\nArticle (terms)\nUnresolved text under bad heading.\nArticle 5\nArticle 5\nReal body."
+        ]
+    )
+    bd = extract_pdf_bytes(
+        defect_pdf,
+        source_id="TEST_F01_DEFECTS",
+        document_id="DOC_F01_DEFECTS",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+    codes = {d.code for d in bd.diagnostics}
+    assert "UNEXPECTED_ARTICLE_BOUNDARY" in codes
+    assert "INVALID_ARTICLE_IDENTIFIER" in codes
+    assert "UNRESOLVED_CONTINUATION" in codes
+    assert "EMPTY_ARTICLE_BODY" in codes
+    assert "DUPLICATE_ARTICLE_ID" in codes
+    assert bd.requires_human_review is True
+
+
+def test_f04_f05_pdf_clause_heading_mixed_ocr_and_document_low_fidelity_coexistence() -> None:
+    # Mixed embedded text on page 1 + scanned image with OCR override on page 2 + low fidelity score
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_text((50, 72), "Article 51(2): Expatriate worker gratuity threshold.", fontsize=11)
+    p2 = doc.new_page()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 80), False)
+    pix.set_rect(pix.irect, (120, 120, 120))
+    p2.insert_image(pymupdf.Rect(50, 50, 200, 200), pixmap=pix)
+    mixed_pdf = doc.tobytes()
+
+    bundle = extract_pdf_bytes(
+        mixed_pdf,
+        source_id="TEST_F05_MIXED_OCR",
+        document_id="DOC_F05_MIXED_OCR",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        measured_fidelity_score=0.80,
+        ocr_text_override={2: "Article 53\nEnd-of-service payment within 14 days."},
+        allow_synthetic=True,
+    )
+    assert [(a.article_number, a.extraction_method) for a in bundle.articles] == [
+        ("51(2)", "pdf_text"),
+        ("53", "ocr"),
+    ]
+    assert all(a.publication_eligibility == "QUARANTINED_REVIEW_REQUIRED" for a in bundle.articles)
+    assert any(r.page_number == 2 and r.extraction_method == "ocr" for r in bundle.review_queue)
+    assert any(
+        r.source_locator == "pdf:document" and "LOW_EXTRACTION_FIDELITY" in r.diagnostic_codes
+        for r in bundle.review_queue
+    )
+
+
+def test_f07_inline_image_ocr_detection_and_override_validation() -> None:
+    inline_pdf = _make_inline_image_pdf_bytes()
+    b_inline = extract_pdf_bytes(
+        inline_pdf,
+        source_id="TEST_F07_INLINE",
+        document_id="DOC_F07_INLINE",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+    assert b_inline.pages[0].image_count >= 1
+    assert b_inline.ocr_required is True
+    assert b_inline.requires_human_review is True
+    assert any(d.code == "OCR_REQUIRED" for d in b_inline.diagnostics)
+
+    # Whitespace-only OCR override must NOT clear ocr_required
+    b_blank = extract_pdf_bytes(
+        inline_pdf,
+        source_id="TEST_F07_BLANK_OCR",
+        document_id="DOC_F07_BLANK_OCR",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        ocr_text_override={1: "   \n\t  "},
+        allow_synthetic=True,
+    )
+    assert b_blank.ocr_required is True
+    assert b_blank.extraction_method == "pdf_text"
+    assert b_blank.requires_human_review is True
+    assert any(d.code == "OCR_OVERRIDE_BLANK" for d in b_blank.diagnostics)
+
+    # Invalid override page identifiers rejected
+    for bad_page in (0, -1, 2):
+        with pytest.raises(ExtractionError, match="OCR override"):
+            extract_pdf_bytes(
+                inline_pdf,
+                source_id="TEST_F07_BAD_PAGE",
+                document_id="DOC_F07_BAD_PAGE",
+                language="en",
+                is_authoritative=False,
+                authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+                redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+                ocr_text_override={bad_page: "Article 1\nText"},
+                allow_synthetic=True,
+            )
+
+
+def test_f08_cmap_excludes_bom_and_compat_ligatures_and_treats_contextual_as_suspicion() -> None:
+    from uae_lexagent.corpus.extractor import analyze_pdf_page_cmap
+
+    # 1. U+FEFF BOM on clean Arabic text must NOT trigger CMap corruption or suspicion
+    corrupt, suspect, ocr_req, diags = analyze_pdf_page_cmap(
+        1, "\ufeffالمادة (1): يسري هذا المرسوم بقانون على جميع العاملين.", language="ar"
+    )
+    assert corrupt is False
+    assert suspect is False
+    assert ocr_req is False
+    assert diags == []
+
+    # 2. Valid Arabic compatibility/honorific ligatures must NOT trigger definite CMap corruption
+    corrupt_lig, suspect_lig, _, diags_lig = analyze_pdf_page_cmap(
+        1, "﷽ ﷲ ﷺ ﷼ ﴿المادة 1﴾ ﻻ يجوز الإنهاء التعسفي", language="ar"
+    )
+    assert corrupt_lig is False
+    assert suspect_lig is False
+    assert diags_lig == []
+
+    # 3. Contextual presentation forms alone indicate suspicion (not definite mapping corruption)
+    corrupt_ctx, suspect_ctx, _, diags_ctx = analyze_pdf_page_cmap(
+        1, "\ufe8e\ufedf\ufee3\ufe8e\ufea9\ufe94", language="ar"
+    )
+    assert corrupt_ctx is False
+    assert suspect_ctx is True
+    assert any(
+        d.detection_basis == "heuristic_suspicion" and d.severity == "quarantine" for d in diags_ctx
+    )

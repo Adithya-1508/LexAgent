@@ -462,3 +462,466 @@ def test_heading_delimited_layout_b_and_unexpected_boundaries(tmp_path: Path) ->
     assert [a.article_number for a in extracted.articles] == ["1", "2"]
     out_file = persist_extraction(staged_root, extracted)
     assert out_file.exists()
+
+
+def test_f02_html_dom_order_inline_continuity_tables_and_removed_tails() -> None:
+    html = (
+        "<!DOCTYPE html><html lang='ar'><body><main>"
+        "<section class='law-article' data-article='1'>"
+        "<h2>المادة (1)</h2>"
+        "Direct statutory intro"
+        "<p>Not<br>permitted</p>"
+        "<script>bad()</script>Following script statutory text"
+        "<ol>"
+        "<li>ل<em>ا</em> يجوز الفصل"
+        "<ol><li>الفرع الأول</li><li>الفرع الثاني</li></ol>"
+        "شرط لاحق بعد القوائم الفرعية."
+        "</li>"
+        "</ol>"
+        "<div class='wrapper'><p>Paragraph one.</p><p>Paragraph two.</p></div>"
+        "<table><tr><th>Item</th><th>Value</th></tr><tr><td>Cap</td><td>100 AED</td></tr></table>"
+        "</section>"
+        "<section class='law-article' data-article='2'>"
+        "<h2>المادة (2)</h2>"
+        "<table><tr><td colspan='2'>Merged schedule cell</td></tr></table>"
+        "</section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    bundle = extract_html_bytes(
+        html,
+        source_id="SRC_F02",
+        document_id="DOC_F02",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    assert [a.article_number for a in bundle.articles] == ["1", "2"]
+    art1 = bundle.articles[0]
+    assert art1.review_required is False
+    assert art1.text == (
+        "Direct statutory intro\n"
+        "Not\npermitted\n"
+        "Following script statutory text\n"
+        "لا يجوز الفصل\n"
+        "الفرع الأول\n"
+        "الفرع الثاني\n"
+        "شرط لاحق بعد القوائم الفرعية.\n"
+        "Paragraph one.\n"
+        "Paragraph two.\n"
+        "Item | Value\n"
+        "Cap | 100 AED"
+    )
+    clause_texts = [c.text for c in art1.clauses]
+    assert "لا يجوز الفصل" in clause_texts
+    assert "Notpermitted" not in art1.text
+    assert "ل ا يجوز" not in art1.text
+    assert clause_texts.index("الفرع الثاني") < clause_texts.index("شرط لاحق بعد القوائم الفرعية.")
+    assert "Paragraph one." in clause_texts and "Paragraph two." in clause_texts
+
+    # Complex merged table preserved and explicitly quarantined (not silently discarded)
+    art2 = bundle.articles[1]
+    assert "Merged schedule cell" in art2.text
+    assert art2.review_required is True
+    assert art2.publication_eligibility == "QUARANTINED_REVIEW_REQUIRED"
+    assert "UNSUPPORTED_HTML_STRUCTURE" in art2.review_reasons
+
+
+def test_f03_mixed_explicit_and_heading_html_layouts_preserve_articles_1_2_3() -> None:
+    mixed_html = (
+        "<!DOCTYPE html><html><body><main>"
+        "<h1>Federal Decree-Law</h1>"
+        "<h2>Article 1 — Definitions</h2>"
+        "<p>Definitions under heading layout.</p>"
+        "<section class='law-article' data-article='2'>"
+        "<h2>Article 2 — Scope</h2>"
+        "<p>Scope under explicit container layout.</p>"
+        "</section>"
+        "<div class='tail-wrapper'>"
+        "<h2>Article 3 — Applicability</h2>"
+        "<p>Applicability under trailing heading layout.</p>"
+        "</div>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    bundle = extract_html_bytes(
+        mixed_html,
+        source_id="SRC_F03_MIXED",
+        document_id="DOC_F03_MIXED",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.GOV_AUTOMATED_TLS_VERIFIED,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    assert [a.article_number for a in bundle.articles] == ["1", "2", "3"]
+    assert bundle.articles[0].text == "Definitions under heading layout."
+    assert bundle.articles[1].text == "Scope under explicit container layout."
+    assert bundle.articles[2].text == "Applicability under trailing heading layout."
+    assert bundle.requires_human_review is False
+
+    # Nested explicit containers trigger ambiguous ownership quarantine without duplicating content
+    nested_html = (
+        "<!DOCTYPE html><html><body><main>"
+        "<section class='law-article' data-article='1'>"
+        "<h2>Article 1</h2><p>Outer text.</p>"
+        "<article data-article='2'><h3>Article 2</h3><p>Inner text.</p></article>"
+        "</section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+    nested = extract_html_bytes(
+        nested_html,
+        source_id="SRC_F03_NESTED",
+        document_id="DOC_F03_NESTED",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    assert [a.article_number for a in nested.articles] == ["1"]
+    assert nested.requires_human_review is True
+    assert "AMBIGUOUS_ARTICLE_STRUCTURE" in nested.articles[0].review_reasons
+
+
+def test_f04_statutory_identifier_grammar_digits_ol_attributes_and_invalid_rejection() -> None:
+    html = (
+        "<!DOCTYPE html><html lang='ar'><body><main>"
+        "<section class='law-article' data-article='۱۲'>"
+        "<h2>Article (۱۲) — Extended Digits</h2>"
+        "<p>(۳) First extended-digit clause.</p>"
+        "<ol start='8'><li>Eighth clause.</li><li value='12'>Twelfth clause.</li></ol>"
+        "</section>"
+        "<section class='law-article' data-article='terms'>"
+        "<h2>Terms and Conditions</h2>"
+        "<p>Non-statutory section must not invent article number.</p>"
+        "</section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    bundle = extract_html_bytes(
+        html,
+        source_id="SRC_F04_HTML",
+        document_id="DOC_F04_HTML",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    assert [a.article_number for a in bundle.articles] == ["12"]
+    assert [c.clause_number for c in bundle.articles[0].clauses] == ["3", "8", "12"]
+    assert "terms" not in {a.article_number for a in bundle.articles}
+    assert bundle.requires_human_review is True
+    assert any(d.code == "INVALID_ARTICLE_IDENTIFIER" for d in bundle.diagnostics)
+    assert any("INVALID_ARTICLE_IDENTIFIER" in r.diagnostic_codes for r in bundle.review_queue)
+
+
+def test_f05_html_review_queue_instance_preservation_and_out_of_order_quarantine() -> None:
+    html = (
+        "<!DOCTYPE html><html lang='ar'><body><main>"
+        "<section class='law-article' data-article='10'>"
+        "<h2>المادة (9)</h2>"
+        "<ul><li>Unordered clause item.</li></ul>"
+        "</section>"
+        "<section class='law-article' data-article='3'>"
+        "<h2>المادة (3)</h2>"
+        "<p>Out-of-order article.</p>"
+        "</section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    bundle = extract_html_bytes(
+        html,
+        source_id="SRC_F05_HTML",
+        document_id="DOC_F05_HTML",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    art10, art3 = bundle.articles
+    assert art10.publication_eligibility == "QUARANTINED_REVIEW_REQUIRED"
+    assert art3.review_required is True
+    assert art3.publication_eligibility == "QUARANTINED_REVIEW_REQUIRED"
+    assert "UNEXPECTED_ARTICLE_BOUNDARY" in art3.review_reasons
+    assert any("conflicts with heading" in r.diagnostic_summary for r in bundle.review_queue)
+    assert any(r.segment_id == "article:3" for r in bundle.review_queue)
+
+
+def test_f06_html_measured_fidelity_validation_and_threshold(tmp_path: Path) -> None:
+    clean_html = (
+        "<!DOCTYPE html><html><body><main>"
+        "<section class='law-article' data-article='1'><h2>Article 1</h2><p>Clean body.</p></section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    # Direct: 0.90 triggers LOW_EXTRACTION_FIDELITY; 0.95 passes; None stays unknown
+    low = extract_html_bytes(
+        clean_html,
+        source_id="SRC_F06_LOW",
+        document_id="DOC_F06",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.GOV_AUTOMATED_TLS_VERIFIED,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        measured_fidelity_score=0.90,
+    )
+    assert low.extraction_fidelity_score_summary == 0.90
+    assert low.articles[0].extraction_fidelity_score == 0.90
+    assert low.requires_human_review is True
+    assert low.articles[0].publication_eligibility == "QUARANTINED_REVIEW_REQUIRED"
+    assert any(d.code == "LOW_EXTRACTION_FIDELITY" for d in low.diagnostics)
+    assert any("LOW_EXTRACTION_FIDELITY" in r.diagnostic_codes for r in low.review_queue)
+
+    exact = extract_html_bytes(
+        clean_html,
+        source_id="SRC_F06_EXACT",
+        document_id="DOC_F06",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.GOV_AUTOMATED_TLS_VERIFIED,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        measured_fidelity_score=0.95,
+    )
+    assert exact.extraction_fidelity_score_summary == 0.95
+    assert exact.requires_human_review is False
+
+    unknown = extract_html_bytes(
+        clean_html,
+        source_id="SRC_F06_NONE",
+        document_id="DOC_F06",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.GOV_AUTOMATED_TLS_VERIFIED,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    assert unknown.extraction_fidelity_score_summary is None
+    assert unknown.articles[0].extraction_fidelity_score is None
+
+    for bad_score in (-1.0, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="measured_fidelity_score"):
+            extract_html_bytes(
+                clean_html,
+                source_id="SRC_F06_BAD",
+                document_id="DOC_F06",
+                language="en",
+                is_authoritative=False,
+                authenticity_tier=AuthenticityTier.GOV_AUTOMATED_TLS_VERIFIED,
+                redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+                measured_fidelity_score=bad_score,  # type: ignore[arg-type]
+            )
+
+    # Staged HTML entry point enforces identical propagation and validation
+    from datetime import datetime, timezone
+
+    from uae_lexagent.corpus.acquisition import ingest_local
+    from uae_lexagent.corpus.extractor import extract_from_staged_source
+    from uae_lexagent.models import CorroborationType, ManualAttestation
+
+    raw_file = tmp_path / "f06.html"
+    raw_file.write_bytes(clean_html)
+    att = ManualAttestation(
+        attestation_id="att-f06",
+        source_id="STAGED_F06",
+        document_id="DOC_STAGED_F06",
+        captured_sha256=hashlib.sha256(clean_html).hexdigest(),
+        operator_id="op-1",
+        acquired_at_utc=datetime.now(timezone.utc),
+        claimed_source_url="https://uaelegislation.gov.ae/en/legislations/1541",
+        portal_navigation_steps="Captured HTML DOM directly from portal.",
+        capture_evidence_ref="evidence/f06.png",
+        independent_cross_check_ref="none",
+        independent_cross_check_passed=False,
+        corroboration_type=CorroborationType.NONE_OPERATOR_ONLY,
+    )
+    staged_root = tmp_path / "staging"
+    ingest_local(
+        raw_file,
+        att,
+        "DOC_STAGED_F06",
+        "en",
+        "MOHRE",
+        False,
+        staged_root,
+        artifact_type="raw_html",
+    )
+    staged_low = extract_from_staged_source(staged_root, "STAGED_F06", measured_fidelity_score=0.90)
+    assert staged_low.extraction_fidelity_score_summary == 0.90
+    assert staged_low.requires_human_review is True
+    assert any(d.code == "LOW_EXTRACTION_FIDELITY" for d in staged_low.diagnostics)
+    with pytest.raises(ValueError, match="measured_fidelity_score"):
+        extract_from_staged_source(staged_root, "STAGED_F06", measured_fidelity_score=-1.0)
+
+
+def test_f10_f11_persistence_checksums_sidecar_reconciliation_and_no_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queued_html = (
+        "<!DOCTYPE html><html><body><main>"
+        "<section class='law-article' data-article='1'><h2>Article 1</h2><ul><li>Item</li></ul></section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+    clean_html = (
+        "<!DOCTYPE html><html><body><main>"
+        "<section class='law-article' data-article='1'><h2>Article 1</h2><p>Clean item.</p></section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+    queued_bundle = extract_html_bytes(
+        queued_html,
+        source_id="SRC_F10_Q",
+        document_id="DOC_F10_Q",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    # F-11: Stale canonical checksum rejected before write
+    tampered = queued_bundle.model_copy(update={"title": "Tampered Title"})
+    with pytest.raises(SnapshotIntegrityError, match="canonical_output_sha256"):
+        persist_extraction(tmp_path, tampered)
+
+    # F-10: Failure during bundle rename leaves no orphaned review sidecar
+    real_replace = __import__("os").replace
+    call_count = {"n": 0}
+
+    def _fail_second_replace(src: object, dst: object) -> None:
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise OSError("Simulated bundle rename failure after review write")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("os.replace", _fail_second_replace)
+    with pytest.raises(OSError, match="Simulated bundle rename failure"):
+        persist_extraction(tmp_path, queued_bundle)
+    monkeypatch.undo()
+    assert not (tmp_path / "review_queue" / "SRC_F10_Q.review.json").exists()
+    assert list((tmp_path / "extracted").glob("*.extraction.json")) == []
+
+    # Normal persist + sidecar deletion + retry reconciliation under lock
+    bundle_path = persist_extraction(tmp_path, queued_bundle)
+    review_path = tmp_path / "review_queue" / "SRC_F10_Q.review.json"
+    assert bundle_path.exists() and review_path.exists()
+    review_path.unlink()
+    assert not review_path.exists()
+    persist_extraction(tmp_path, queued_bundle)
+    assert review_path.exists()
+
+    # Different content for same source_id must NOT overwrite accepted evidence
+    different_bundle = extract_html_bytes(
+        clean_html,
+        source_id="SRC_F10_Q",
+        document_id="DOC_F10_Q",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    with pytest.raises(SnapshotIntegrityError, match="already accepted"):
+        persist_extraction(tmp_path, different_bundle)
+
+    # Empty-queue bundle cleans stale sidecar file left on disk
+    clean_bundle = extract_html_bytes(
+        clean_html,
+        source_id="SRC_F10_CLEAN",
+        document_id="DOC_F10_CLEAN",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+    )
+    stale_sidecar = tmp_path / "review_queue" / "SRC_F10_CLEAN.review.json"
+    stale_sidecar.write_text('[{"stale": true}]', encoding="utf-8")
+    persist_extraction(tmp_path, clean_bundle)
+    assert not stale_sidecar.exists()
+
+
+def test_f12_historical_provenance_requires_bound_evidence_and_keeps_claims_unresolved(
+    tmp_path: Path,
+) -> None:
+    from uae_lexagent.corpus.extractor import HistoricalSourceEvidence
+
+    # Caller-supplied gazette_712_2021_original on consolidated bytes without evidence stays unverified & quarantined
+    unverified_claim = extract_html_bytes(
+        _SAMPLE_AR_STATUTE_HTML,
+        source_id="SRC_F12_UNVERIFIED",
+        document_id="DOC_F12_UNVERIFIED",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        historical_edition="gazette_712_2021_original",
+    )
+    assert unverified_claim.requested_historical_edition == "gazette_712_2021_original"
+    assert unverified_claim.verified_historical_lineage is False
+    assert unverified_claim.historical_provenance_status == "unverified_claimed_edition"
+    assert unverified_claim.requires_human_review is True
+    assert any(d.code == "UNVERIFIED_HISTORICAL_LINEAGE" for d in unverified_claim.diagnostics)
+    assert all(
+        a.publication_eligibility == "QUARANTINED_REVIEW_REQUIRED"
+        for a in unverified_claim.articles
+    )
+    persist_extraction(tmp_path, unverified_claim)
+    assert report_gazette_712_blocker(tmp_path).acquired is False
+
+    # Synthetic historical controls never satisfy official Gazette 712 blocker
+    syn_hist = extract_html_bytes(
+        _SAMPLE_AR_STATUTE_HTML,
+        source_id="SYNTHETIC_TEST_ONLY_G712",
+        document_id="SYNTHETIC_TEST_ONLY_DOC_G712",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        historical_edition="gazette_712_2021_original",
+        allow_synthetic=True,
+    )
+    assert syn_hist.historical_provenance_status == "synthetic_test_only"
+    assert syn_hist.verified_historical_lineage is False
+
+    # Accepted HistoricalSourceEvidence must match exact source_id, document_id, and snapshot_sha256
+    hist_bytes = _SAMPLE_AR_STATUTE_HTML.replace(b"(6)", b"(6) historical")
+    hist_sha = hashlib.sha256(hist_bytes).hexdigest()
+    mismatched_ev = HistoricalSourceEvidence(
+        source_id="SRC_F12_REAL",
+        document_id="DOC_F12_REAL",
+        snapshot_sha256="a" * 64,
+        attestation_id="att-g712-1",
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        evidence_ref="gazette/712/page4.pdf",
+    )
+    with pytest.raises(SnapshotIntegrityError, match="HistoricalSourceEvidence"):
+        extract_html_bytes(
+            hist_bytes,
+            source_id="SRC_F12_REAL",
+            document_id="DOC_F12_REAL",
+            language="ar",
+            is_authoritative=True,
+            authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+            redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+            historical_edition="gazette_712_2021_original",
+            historical_evidence=mismatched_ev,
+        )
+
+    valid_ev = HistoricalSourceEvidence(
+        source_id="SRC_F12_REAL",
+        document_id="DOC_F12_REAL",
+        snapshot_sha256=hist_sha,
+        attestation_id="att-g712-1",
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        evidence_ref="gazette/712/page4.pdf",
+    )
+    verified_hist = extract_html_bytes(
+        hist_bytes,
+        source_id="SRC_F12_REAL",
+        document_id="DOC_F12_REAL",
+        language="ar",
+        is_authoritative=True,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        historical_edition="gazette_712_2021_original",
+        historical_evidence=valid_ev,
+    )
+    assert verified_hist.verified_historical_lineage is True
+    assert verified_hist.historical_provenance_status == "verified_attested_historical"
+    assert verified_hist.historical_evidence_source_id == "SRC_F12_REAL"
+    assert verified_hist.historical_evidence_snapshot_sha256 == hist_sha

@@ -7,19 +7,22 @@ Lifecycle & Architectural Boundaries:
 - Produces deterministic intermediate `ExtractionBundle` artifacts stored in private staging
   (`data/.acquisition/extracted/`) without mutating `data/official_sources/` or auto-promoting
   any `publication_state` to `VERIFIED_PUBLISHABLE`.
-- Enforces strict isolation between consolidated texts and historical Gazette 712 sources.
+- Enforces strict isolation between consolidated texts and historical Gazette 712 sources, and
+  separates caller-requested edition classification from verified historical provenance.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import re
 import stat
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from ..models import AuthenticityTier, LegalSource, RedistributionClearance
 from .acquisition import SourceRole
@@ -37,7 +40,7 @@ from .storage import (
     compute_snapshot_path,
 )
 
-EXTRACTOR_VERSION = "1.0.0"
+EXTRACTOR_VERSION = "1.1.0"
 EXTRACTION_FIDELITY_THRESHOLD = 0.95
 MAX_EXTRACTION_BYTES = 50_000_000  # 50 MB
 MAX_PDF_PAGES = 500
@@ -45,6 +48,26 @@ MAX_PDF_EXTRACTED_TEXT_BYTES = 20_000_000  # 20 MB guard against PDF decompressi
 MAX_DOM_DEPTH = 128
 MAX_DOM_NODES = 100_000
 GAZETTE_712_SOURCE_BLOCKER = "PENDING_GAZETTE_712_ORIGINAL_2021_ACQUISITION"
+
+VISIBLE_TEXT_RECONSTRUCTION_CONTRACT = (
+    "Canonical DOM-order visible-text reconstruction: "
+    "(1) stripped/chrome element removal preserves element.tail in DOM order; "
+    "(2) inline elements (<em>, <span>, <strong>, <a>, etc.) preserve word continuity without injected spaces; "
+    "(3) <br>/<hr> and block boundaries emit newlines without fusing adjacent words; "
+    "(4) nested <ol>/<ul> subclauses are emitted in exact DOM order before any trailing proviso text; "
+    "(5) sibling block elements under wrapper <div>/<section> containers remain distinct segments; "
+    "(6) simple regular tables reconstruct cell rows with ' | ' and '\\n', while complex merged/nested tables "
+    "and unsupported substantive structures are explicitly quarantined rather than silently discarded."
+)
+
+STATUTORY_IDENTIFIER_GRAMMAR = (
+    "Shared HTML/PDF statutory identifier grammar: "
+    "base positive integer [1..9999] across ASCII (0-9), Arabic-Indic (\u0660-\u0669), "
+    "and Extended Arabic-Indic (\u06f0-\u06f9) digits; optional statutory suffix "
+    "('مكرر'/'مكرراً' with optional sub-marker, or 'bis'/'ter'/'quater'); "
+    "optional clause/subclause qualifiers e.g. '(2)' or '(2)(a)'. "
+    "Ordered lists honor <ol start=...> and <li value=...>. Unsupported identifiers are quarantined/rejected."
+)
 
 _ARTICLE_CONTAINERS_SELECTOR = ("section", "article", "div")
 _STRIP_TAGS = frozenset(
@@ -60,15 +83,119 @@ _CHALLENGE_HTML_RE = re.compile(
     re.I,
 )
 
-_ARTICLE_HEADING_RE = re.compile(
-    r"^\s*(?:المادة|مادة|Article)\s*\(?\s*([0-9٠-٩]+(?:\s*(?:مكرر|bis|ter))?)\s*\)?\s*(?:[—\-:–]\s*(.+))?$",
+_BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "ol",
+        "ul",
+        "li",
+        "table",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "blockquote",
+        "pre",
+        "dl",
+        "dt",
+        "dd",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "main",
+        "address",
+    }
+)
+_UNSUPPORTED_SUBSTANTIVE_TAGS = frozenset(
+    {"form", "fieldset", "figure", "figcaption", "details", "summary", "dialog", "canvas", "math"}
+)
+_INLINE_PASS_TAGS = frozenset(
+    {
+        "em",
+        "strong",
+        "b",
+        "i",
+        "u",
+        "s",
+        "span",
+        "a",
+        "small",
+        "big",
+        "sub",
+        "sup",
+        "mark",
+        "abbr",
+        "cite",
+        "code",
+        "kbd",
+        "samp",
+        "var",
+        "q",
+        "dfn",
+        "time",
+        "bdi",
+        "bdo",
+        "label",
+        "font",
+        "ins",
+        "del",
+        "ruby",
+        "rt",
+        "rp",
+        "data",
+        "wbr",
+    }
+)
+
+_ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_DIGIT_CHARS = r"0-9\u0660-\u0669\u06f0-\u06f9"
+
+# Shared canonical identifier grammar (evaluated after digit translation to ASCII)
+_ARTICLE_ID_TOKEN_RE = re.compile(
+    r"^\s*\(?\s*([0-9]{1,4})\s*\)?"
+    r"(?:\s*((?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[0-9]{1,3}\)?))?)|bis|ter|quater))?"
+    r"((?:\s*\(\s*(?:[0-9]{1,3}|[أ-يa-zA-Z])\s*\)){0,2})"
+    r"(?:\s*((?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[0-9]{1,3}\)?))?)|bis|ter|quater))?\s*$",
     re.I,
 )
+
+# Heading with explicit keyword: المادة / مادة / Article
+_ARTICLE_HEADING_PREFIX_RE = re.compile(
+    r"^\s*(?:المادة|مادة|Article)\b\s*(.*)$",
+    re.I | re.S,
+)
+_HEADING_BODY_WITH_SEP_RE = re.compile(
+    rf"^(?P<ident>\(?\s*[{_DIGIT_CHARS}]{{1,4}}\s*\)?"
+    rf"(?:\s*(?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[{_DIGIT_CHARS}]{{1,3}}\)?))?|bis|ter|quater))?"
+    rf"(?:\s*\(\s*(?:[{_DIGIT_CHARS}]{{1,3}}|[أ-يa-zA-Z])\s*\)){{0,2}}"
+    rf"(?:\s*(?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[{_DIGIT_CHARS}]{{1,3}}\)?))?|bis|ter|quater))?)"
+    rf"(?:\s*(?P<sep>[—\-:–])\s*(?P<rest>.+?))?\s*$",
+    re.I | re.S,
+)
+_HEADING_BODY_UNSEPARATED_RE = re.compile(
+    rf"^(?P<ident>\(?\s*[{_DIGIT_CHARS}]{{1,4}}\s*\)?"
+    rf"(?:\s*(?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[{_DIGIT_CHARS}]{{1,3}}\)?))?|bis|ter|quater))?"
+    rf"(?:\s*\(\s*(?:[{_DIGIT_CHARS}]{{1,3}}|[أ-يa-zA-Z])\s*\)){{0,2}}"
+    rf"(?:\s*(?:مكرر(?:اً)?(?:\s+(?:[أ-يa-zA-Z]|\(?[{_DIGIT_CHARS}]{{1,3}}\)?))?|bis|ter|quater))?)"
+    rf"(?:\s+(?P<rest>.+))?\s*$",
+    re.I | re.S,
+)
+_AMBIGUOUS_ARTICLE_HEADING_RE = re.compile(
+    r"^\s*(?:المادة|مادة|Article)\b\s*(?:$|\([^)]*\)|[^\s:]+(?:\s*[:—\-–]|$))",
+    re.I,
+)
+
 _LEADING_CLAUSE_PREFIX_RE = re.compile(
-    r"^\s*(?:\(([0-9٠-٩]+|[أ-يa-zA-Z])\)|([0-9٠-٩]+|[أ-يa-zA-Z])[.\-)])\s+(.+)$",
+    rf"^\s*(?:\(\s*([{_DIGIT_CHARS}]+|[أ-يa-zA-Z])\s*\)|([{_DIGIT_CHARS}]+|[أ-يa-zA-Z])[.\-)])(?:\s+(.+)|\s*)$",
     re.S,
 )
-_ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 
 class ExtractionError(AcquisitionError):
@@ -162,12 +289,39 @@ class ReviewQueueItem(BaseModel):
     quarantined_publication_state: Literal["BLOCKED_LEGAL_TOPIC"] = "BLOCKED_LEGAL_TOPIC"
 
 
-class ExtractionBundle(BaseModel):
-    """Deterministic intermediate extraction artifact stored in private staging."""
+class HistoricalSourceEvidence(BaseModel):
+    """Accepted historical source provenance binding a Gazette 712 artifact to exact bytes."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: str = "5.2.2-intermediate.1"
+    source_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    snapshot_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    gazette_number: Literal["712"] = "712"
+    gazette_date: Literal["2021-09-26"] = "2021-09-26"
+    attestation_id: str = Field(min_length=1)
+    authenticity_tier: AuthenticityTier
+    evidence_ref: str = Field(min_length=1)
+    accepted: Literal[True] = True
+
+    @field_validator("authenticity_tier")
+    @classmethod
+    def _reject_legacy_unattested(cls, tier: AuthenticityTier) -> AuthenticityTier:
+        if tier is AuthenticityTier.LEGACY_UNATTESTED:
+            raise ValueError("HistoricalSourceEvidence cannot use LEGACY_UNATTESTED tier")
+        return tier
+
+
+class ExtractionBundle(BaseModel):
+    """Deterministic intermediate extraction artifact stored in private staging.
+
+    Note: `canonical_output_sha256` establishes byte-level content integrity of the serialized
+    extraction output only; it does not establish source authenticity.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: str = "5.2.2-intermediate.2"
     document_id: str = Field(min_length=1)
     source_id: str = Field(min_length=1)
     snapshot_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
@@ -180,6 +334,16 @@ class ExtractionBundle(BaseModel):
     source_role: SourceRole
     is_historical_unamended_source: bool = False
     historical_source_edition: str | None = None
+    requested_historical_edition: str | None = None
+    verified_historical_lineage: bool = False
+    historical_provenance_status: Literal[
+        "not_applicable",
+        "unverified_claimed_edition",
+        "verified_attested_historical",
+        "synthetic_test_only",
+    ] = "not_applicable"
+    historical_evidence_source_id: str | None = None
+    historical_evidence_snapshot_sha256: str | None = None
     is_synthetic_fixture: bool = False
     title: str | None = None
     headings: tuple[str, ...] = ()
@@ -212,8 +376,30 @@ class HistoricalBlockerRecord(BaseModel):
     )
 
 
-def report_gazette_712_blocker() -> HistoricalBlockerRecord:
-    """Return explicit unresolved historical acquisition status for Gazette 712."""
+def report_gazette_712_blocker(staging_root: Path | None = None) -> HistoricalBlockerRecord:
+    """Return explicit unresolved historical acquisition status for Gazette 712.
+
+    Unverified claimed editions and synthetic fixtures never clear the Gazette 712 blocker.
+    """
+    if staging_root is not None:
+        root = _private_root(staging_root)
+        extracted_dir = root / "extracted"
+        if extracted_dir.exists():
+            _check_path(extracted_dir, directory=True)
+            for bundle_file in sorted(extracted_dir.glob("*.extraction.json")):
+                bundle = _read_and_verify_persisted_bundle(bundle_file)
+                if (
+                    bundle.verified_historical_lineage
+                    and not bundle.is_synthetic_fixture
+                    and bundle.historical_provenance_status == "verified_attested_historical"
+                ):
+                    return HistoricalBlockerRecord(
+                        acquired=True,
+                        reason=(
+                            f"Verified Gazette 712 historical evidence bound to source "
+                            f"'{bundle.source_id}' ({bundle.snapshot_sha256})."
+                        ),
+                    )
     return HistoricalBlockerRecord()
 
 
@@ -233,21 +419,146 @@ def get_toolchain_metadata() -> dict[str, str]:
 def _compute_bundle_canonical_hash(payload: dict[str, Any]) -> str:
     canonical = dict(payload)
     canonical.pop("canonical_output_sha256", None)
-    import json
-
     serialized = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _finalize_bundle(bundle_dict: dict[str, Any]) -> ExtractionBundle:
+    candidate_data = dict(bundle_dict)
+    candidate_data["canonical_output_sha256"] = "0" * 64
+    validated = ExtractionBundle(**candidate_data)
+    digest = _compute_bundle_canonical_hash(validated.model_dump(mode="json"))
+    finalized = validated.model_copy(update={"canonical_output_sha256": digest})
+    return verify_extraction_bundle(finalized)
+
+
 def _deterministic_review_id(
-    source_id: str, snapshot_sha256: str, codes: tuple[str, ...], locator: str
+    source_id: str,
+    snapshot_sha256: str,
+    codes: tuple[str, ...],
+    locator: str,
+    page_number: int | None = None,
 ) -> str:
-    seed = f"{source_id}|{snapshot_sha256}|{','.join(sorted(codes))}|{locator}"
+    seed = f"{source_id}|{snapshot_sha256}|{','.join(sorted(codes))}|{locator}|{page_number or ''}"
     return "rev-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
-def _normalize_article_num(raw_num: str) -> str:
-    return re.sub(r"\s+", " ", raw_num.translate(_ARABIC_DIGITS_TRANS)).strip()
+def _validate_fidelity_score(score: float | None) -> float | None:
+    """Validate optional extraction fidelity score consistently across HTML and PDF."""
+    if score is None:
+        return None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValueError(
+            f"measured_fidelity_score must be a finite float in [0.0, 1.0], got {score!r}"
+        )
+    numeric = float(score)
+    if not math.isfinite(numeric) or not (0.0 <= numeric <= 1.0):
+        raise ValueError(
+            f"measured_fidelity_score must be a finite float in [0.0, 1.0], got {score!r}"
+        )
+    return numeric
+
+
+def parse_article_identifier(raw: str | None) -> str | None:
+    """Parse and canonicalize a statutory article identifier under the shared grammar.
+
+    Supports ASCII (0-9), Arabic-Indic (٠-٩), and Extended Arabic-Indic (۰-۹) digits,
+    clause qualifiers such as `51(2)`, and suffixes (`مكرر`, `bis`, `ter`, `quater`).
+    Rejects non-statutory strings (e.g. `terms`, `0`, empty) by returning None.
+    """
+    if raw is None:
+        return None
+    translated = re.sub(r"\s+", " ", raw.translate(_ARABIC_DIGITS_TRANS)).strip()
+    if not translated:
+        return None
+    m = _ARTICLE_ID_TOKEN_RE.fullmatch(translated)
+    if not m:
+        return None
+    base_num_int = int(m.group(1))
+    if base_num_int <= 0:
+        return None
+    parts = [str(base_num_int)]
+    suffix_pre = m.group(2)
+    qualifiers = m.group(3) or ""
+    suffix_post = m.group(4)
+
+    def _norm_suffix(suf: str) -> str:
+        s = re.sub(r"\s+", " ", suf).strip()
+        if s.lower() in {"bis", "ter", "quater"}:
+            return s.lower()
+        return s
+
+    if suffix_pre:
+        parts.append(f" {_norm_suffix(suffix_pre)}")
+    if qualifiers:
+        cleaned_quals = re.sub(r"\s*\(\s*([^)]+?)\s*\)\s*", r"(\1)", qualifiers).strip()
+        parts.append(cleaned_quals)
+    if suffix_post:
+        parts.append(f" {_norm_suffix(suffix_post)}")
+    return "".join(parts)
+
+
+def _parse_article_heading(
+    heading_text: str, *, allow_unseparated_title: bool = False
+) -> tuple[Literal["valid", "invalid_article", "non_article"], str | None, str | None, str | None]:
+    """Classify a heading line as valid article, ambiguous/invalid article, or non-article.
+
+    Returns `(status, article_number, separator, trailing_text)`.
+    """
+    cleaned = _clean_dom_text(heading_text)
+    if not cleaned:
+        return "non_article", None, None, None
+    m_prefix = _ARTICLE_HEADING_PREFIX_RE.match(cleaned)
+    if not m_prefix:
+        return "non_article", None, None, None
+    remainder = m_prefix.group(1).strip()
+    if not remainder:
+        return "invalid_article", None, None, None
+
+    m_body = _HEADING_BODY_WITH_SEP_RE.match(remainder)
+    if m_body:
+        ident = parse_article_identifier(m_body.group("ident"))
+        if ident is not None:
+            sep = m_body.groupdict().get("sep")
+            rest = m_body.group("rest")
+            trailing = _clean_dom_text(rest) if rest else None
+            return "valid", ident, sep, trailing or None
+
+    if allow_unseparated_title:
+        m_unsep = _HEADING_BODY_UNSEPARATED_RE.match(remainder)
+        if m_unsep:
+            ident = parse_article_identifier(m_unsep.group("ident"))
+            if ident is not None:
+                rest = m_unsep.group("rest")
+                trailing = _clean_dom_text(rest) if rest else None
+                return "valid", ident, None, trailing or None
+
+    if allow_unseparated_title or _AMBIGUOUS_ARTICLE_HEADING_RE.match(cleaned):
+        return "invalid_article", None, None, None
+    return "non_article", None, None, None
+
+
+def _parse_int_attr(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    translated = raw.translate(_ARABIC_DIGITS_TRANS).strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", translated):
+        return None
+    return int(translated)
+
+
+def _parse_clause_marker(text: str) -> str | None:
+    m = _LEADING_CLAUSE_PREFIX_RE.match(text)
+    if not m:
+        return None
+    marker = m.group(1) or m.group(2)
+    if not marker:
+        return None
+    normalized = marker.translate(_ARABIC_DIGITS_TRANS).strip()
+    if normalized.isdigit():
+        num = int(normalized)
+        return str(num) if num > 0 else None
+    return normalized
 
 
 def _clean_dom_text(raw: str) -> str:
@@ -275,6 +586,82 @@ def _validate_synthetic_boundary(source_id: str, document_id: str, allow_synthet
             "Synthetic test fixtures cannot be extracted without explicit allow_synthetic=True"
         )
     return is_synthetic
+
+
+def _resolve_historical_classification(
+    *,
+    historical_edition: str | None,
+    historical_evidence: HistoricalSourceEvidence | None,
+    source_id: str,
+    document_id: str,
+    snapshot_sha256: str,
+    is_synthetic: bool,
+    attestation_id: str | None = None,
+) -> tuple[
+    bool,
+    bool,
+    Literal[
+        "not_applicable",
+        "unverified_claimed_edition",
+        "verified_attested_historical",
+        "synthetic_test_only",
+    ],
+    str | None,
+    str | None,
+    list[ExtractionDiagnostic],
+]:
+    """Separate caller-requested edition classification from verified historical provenance."""
+    diagnostics: list[ExtractionDiagnostic] = []
+    if historical_evidence is not None:
+        evidence = HistoricalSourceEvidence.model_validate(historical_evidence.model_dump())
+        if is_synthetic:
+            raise SecurityPolicyViolationError(
+                "Synthetic fixtures cannot carry official HistoricalSourceEvidence"
+            )
+        if historical_edition != "gazette_712_2021_original":
+            raise SecurityPolicyViolationError(
+                "HistoricalSourceEvidence requires historical_edition='gazette_712_2021_original'"
+            )
+        if (
+            evidence.source_id != source_id
+            or evidence.document_id != document_id
+            or evidence.snapshot_sha256.lower() != snapshot_sha256.lower()
+        ):
+            raise SnapshotIntegrityError(
+                "HistoricalSourceEvidence does not match exact source_id, document_id, and snapshot_sha256"
+            )
+        if attestation_id is not None and evidence.attestation_id != attestation_id:
+            raise SnapshotIntegrityError(
+                "HistoricalSourceEvidence attestation_id mismatches LegalSource attestation_id"
+            )
+        return (
+            True,
+            True,
+            "verified_attested_historical",
+            evidence.source_id,
+            evidence.snapshot_sha256.lower(),
+            diagnostics,
+        )
+
+    if historical_edition != "gazette_712_2021_original":
+        return False, False, "not_applicable", None, None, diagnostics
+
+    if is_synthetic:
+        return True, False, "synthetic_test_only", None, None, diagnostics
+
+    diagnostics.append(
+        ExtractionDiagnostic(
+            code="UNVERIFIED_HISTORICAL_LINEAGE",
+            severity="quarantine",
+            detection_basis="structural_check",
+            message=(
+                "Caller requested 'gazette_712_2021_original' classification without accepted "
+                "HistoricalSourceEvidence bound to source_id and snapshot_sha256."
+            ),
+            source_locator="document:historical_provenance",
+        )
+    )
+    return True, False, "unverified_claimed_edition", None, None, diagnostics
 
 
 def _read_snapshot_single_open(path: Path, *, expected_sha256: str, max_bytes: int) -> bytes:
@@ -333,155 +720,760 @@ def _is_chrome_element(elem: Any) -> bool:
     return bool(_CHROME_MARKERS_RE.search(cls_and_id))
 
 
+def _remove_preserving_tail(parent: Any, child: Any, prev_sibling: Any | None) -> None:
+    """Remove an element while preserving its `.tail` text in exact DOM order."""
+    tail = child.tail
+    if tail:
+        if prev_sibling is not None:
+            prev_sibling.tail = (prev_sibling.tail or "") + tail
+        else:
+            parent.text = (parent.text or "") + tail
+    parent.remove(child)
+
+
 def _strip_chrome_iteratively(root: Any) -> None:
-    """Remove scripts, styles, navigation, cookie banners, and portal chrome deterministically."""
+    """Remove scripts, styles, navigation, cookie banners, and portal chrome without losing tails."""
     stack: list[Any] = [root]
     while stack:
         parent = stack.pop()
         children = list(parent)
+        prev_kept: Any | None = None
         for child in children:
-            tag = child.tag if isinstance(child.tag, str) else ""
-            if tag.lower() in _STRIP_TAGS or _is_chrome_element(child):
-                parent.remove(child)
+            tag = child.tag.lower() if isinstance(child.tag, str) else ""
+            if tag in _STRIP_TAGS or _is_chrome_element(child):
+                _remove_preserving_tail(parent, child, prev_kept)
             else:
+                prev_kept = child
                 stack.append(child)
 
 
-def _node_text(elem: Any) -> str:
-    return _clean_dom_text("".join(elem.itertext()))
+def _collect_inline_text(elem: Any) -> str:
+    """Reconstruct visible text inside an element in DOM order without fusing across <br>/blocks."""
+    parts: list[str] = []
+
+    def _walk(node: Any) -> None:
+        tag = node.tag.lower() if isinstance(node.tag, str) else ""
+        if tag in {"br", "hr"}:
+            parts.append("\n")
+            return
+        is_block = tag in _BLOCK_TAGS and node is not elem
+        if is_block:
+            parts.append("\n")
+        if node.text:
+            parts.append(node.text)
+        for ch in node:
+            _walk(ch)
+            if ch.tail:
+                parts.append(ch.tail)
+        if is_block:
+            parts.append("\n")
+
+    _walk(elem)
+    return _clean_dom_text("".join(parts))
 
 
-def _extract_clauses_from_article_elements(
-    elements: list[Any], article_locator: str
+def _is_explicit_article_container(elem: Any) -> bool:
+    tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
+    cls_tokens = (elem.get("class") or "").split()
+    return (
+        elem.get("data-article") is not None
+        or "law-article" in cls_tokens
+        or "article-block" in cls_tokens
+        or tag == "article"
+    )
+
+
+def _extract_table(
+    table_elem: Any, table_locator: str
 ) -> tuple[list[ExtractedClause], list[ExtractionDiagnostic], list[str]]:
-    """Extract deterministic clauses, nested subclauses, and full body text parts."""
+    """Extract supported <table> structures faithfully; quarantine complex merged/nested tables."""
+    diagnostics: list[ExtractionDiagnostic] = []
+    clauses: list[ExtractedClause] = []
+    body_parts: list[str] = []
+
+    has_nested_table = any(
+        isinstance(desc.tag, str) and desc.tag.lower() == "table" and desc is not table_elem
+        for desc in table_elem.iter()
+    )
+    has_spans = False
+    row_texts: list[str] = []
+
+    # Collect caption and direct rows from table or thead/tbody/tfoot in DOM order (skipping nested tables)
+    row_elems: list[Any] = []
+    for child in table_elem:
+        ctag = child.tag.lower() if isinstance(child.tag, str) else ""
+        if ctag == "caption":
+            cap_text = _clean_dom_text(_collect_inline_text(child).replace("\n", " "))
+            if cap_text:
+                row_texts.append(cap_text)
+        elif ctag == "tr":
+            row_elems.append(child)
+        elif ctag in {"thead", "tbody", "tfoot"}:
+            for sub in child:
+                if isinstance(sub.tag, str) and sub.tag.lower() == "tr":
+                    row_elems.append(sub)
+
+    for tr in row_elems:
+        cells: list[str] = []
+        for cell in tr:
+            cell_tag = cell.tag.lower() if isinstance(cell.tag, str) else ""
+            if cell_tag not in {"th", "td"}:
+                continue
+            colspan = _parse_int_attr(cell.get("colspan"))
+            rowspan = _parse_int_attr(cell.get("rowspan"))
+            if (colspan is not None and colspan > 1) or (rowspan is not None and rowspan > 1):
+                has_spans = True
+            cell_text = _clean_dom_text(_collect_inline_text(cell).replace("\n", " "))
+            cells.append(cell_text)
+        if any(cells):
+            row_texts.append(" | ".join(cells))
+
+    if has_nested_table or has_spans:
+        diagnostics.append(
+            ExtractionDiagnostic(
+                code="UNSUPPORTED_HTML_STRUCTURE",
+                severity="quarantine",
+                detection_basis="structural_check",
+                message=(
+                    "Complex HTML table with merged cells (colspan/rowspan) or nested tables "
+                    "requires human review."
+                ),
+                source_locator=table_locator,
+            )
+        )
+
+    table_text = "\n".join(row_texts).strip()
+    if not table_text:
+        fallback = _collect_inline_text(table_elem)
+        if fallback:
+            table_text = fallback
+            diagnostics.append(
+                ExtractionDiagnostic(
+                    code="UNSUPPORTED_HTML_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message="Table content without standard row/cell structure requires human review.",
+                    source_locator=table_locator,
+                )
+            )
+
+    if table_text:
+        clauses.append(
+            ExtractedClause(
+                clause_number=None,
+                subclause_number=None,
+                text=table_text,
+                normalized_text=normalize_arabic_search(table_text),
+                source_locator=table_locator,
+            )
+        )
+        body_parts.append(table_text)
+
+    return clauses, diagnostics, body_parts
+
+
+def _extract_list_element(
+    list_elem: Any,
+    list_locator: str,
+    *,
+    parent_clause_num: str | None = None,
+    depth: int = 1,
+) -> tuple[list[ExtractedClause], list[ExtractionDiagnostic], list[str]]:
+    """Extract <ol>/<ul> clauses in strict DOM order, honoring start/value and trailing provisos."""
     clauses: list[ExtractedClause] = []
     diagnostics: list[ExtractionDiagnostic] = []
     body_parts: list[str] = []
 
-    list_counter = 0
-    for elem in elements:
-        tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
-        if tag in {"h1", "h2", "h3", "h4"} or (
-            isinstance(elem.get("class"), str)
-            and any(c in elem.get("class", "") for c in ("article-title", "article-number"))
-        ):
-            continue
+    list_tag = list_elem.tag.lower() if isinstance(list_elem.tag, str) else "ol"
+    if list_tag == "ul":
+        diagnostics.append(
+            ExtractionDiagnostic(
+                code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                severity="quarantine",
+                detection_basis="structural_check",
+                message=(
+                    "Unordered <ul> clause list encountered; ordering ambiguity requires review."
+                    if depth == 1
+                    else "Unordered nested <ul> subclauses require review."
+                ),
+                source_locator=list_locator,
+            )
+        )
 
-        if tag in {"ol", "ul"}:
-            if tag == "ul":
+    next_num = 1
+    if list_tag == "ol":
+        start_attr = list_elem.get("start")
+        if start_attr is not None:
+            parsed_start = _parse_int_attr(start_attr)
+            if parsed_start is None:
                 diagnostics.append(
                     ExtractionDiagnostic(
                         code="AMBIGUOUS_ARTICLE_STRUCTURE",
                         severity="quarantine",
                         detection_basis="structural_check",
-                        message="Unordered <ul> clause list encountered; ordering ambiguity requires review.",
-                        source_locator=f"{article_locator}/ul",
+                        message=f"Invalid <ol start={start_attr!r}> attribute requires review.",
+                        source_locator=list_locator,
                     )
                 )
-            li_items = [
-                child for child in elem if isinstance(child.tag, str) and child.tag.lower() == "li"
-            ]
-            for idx, li in enumerate(li_items, start=1):
-                list_counter += 1
-                clause_num = str(li.get("data-clause") or idx)
-                # Direct text of <li> excluding nested <ol>/<ul>
-                nested_lists = [
-                    c for c in li if isinstance(c.tag, str) and c.tag.lower() in {"ol", "ul"}
-                ]
-                lead_fragments: list[str] = []
-                if li.text:
-                    lead_fragments.append(li.text)
-                for c in li:
-                    ctag = c.tag.lower() if isinstance(c.tag, str) else ""
-                    if ctag not in {"ol", "ul"}:
-                        lead_fragments.append("".join(c.itertext()))
-                    if c.tail:
-                        lead_fragments.append(c.tail)
-                lead_text = _clean_dom_text(" ".join(lead_fragments))
-                clause_loc = f"{article_locator}/{tag}/li[{idx}]"
-                if lead_text:
-                    clauses.append(
-                        ExtractedClause(
-                            clause_number=clause_num,
-                            subclause_number=None,
-                            text=lead_text,
-                            normalized_text=normalize_arabic_search(lead_text),
-                            source_locator=clause_loc,
+            else:
+                next_num = parsed_start
+        if list_elem.get("reversed") is not None:
+            diagnostics.append(
+                ExtractionDiagnostic(
+                    code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message="Reversed <ol> numbering requires human review.",
+                    source_locator=list_locator,
+                )
+            )
+
+    li_items = [
+        child for child in list_elem if isinstance(child.tag, str) and child.tag.lower() == "li"
+    ]
+
+    for idx, li in enumerate(li_items, start=1):
+        li_locator = f"{list_locator}/li[{idx}]"
+        if list_tag == "ol":
+            val_attr = li.get("value")
+            if val_attr is not None:
+                parsed_val = _parse_int_attr(val_attr)
+                if parsed_val is None:
+                    diagnostics.append(
+                        ExtractionDiagnostic(
+                            code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message=f"Invalid <li value={val_attr!r}> attribute requires review.",
+                            source_locator=li_locator,
                         )
                     )
-                    body_parts.append(lead_text)
+                    current_num = next_num
+                    next_num += 1
+                else:
+                    current_num = parsed_val
+                    next_num = parsed_val + 1
+            else:
+                current_num = next_num
+                next_num += 1
+            default_num: str | None = str(current_num)
+        else:
+            default_num = None
 
-                for n_idx, nested in enumerate(nested_lists, start=1):
-                    nested_tag = nested.tag.lower()
-                    if nested_tag == "ul":
-                        diagnostics.append(
-                            ExtractionDiagnostic(
-                                code="AMBIGUOUS_ARTICLE_STRUCTURE",
-                                severity="quarantine",
-                                detection_basis="structural_check",
-                                message="Unordered nested <ul> subclauses require review.",
-                                source_locator=f"{clause_loc}/ul[{n_idx}]",
-                            )
-                        )
-                    sub_items = [
-                        sc for sc in nested if isinstance(sc.tag, str) and sc.tag.lower() == "li"
-                    ]
-                    for s_idx, sub_li in enumerate(sub_items, start=1):
-                        # Reject depth > 2 nested lists as ambiguous
-                        if any(
-                            isinstance(dc.tag, str) and dc.tag.lower() in {"ol", "ul"}
-                            for dc in sub_li.iter()
-                            if dc is not sub_li
-                        ):
-                            diagnostics.append(
-                                ExtractionDiagnostic(
-                                    code="AMBIGUOUS_ARTICLE_STRUCTURE",
-                                    severity="quarantine",
-                                    detection_basis="structural_check",
-                                    message="Deeply nested clause (>2 levels) requires human review.",
-                                    source_locator=f"{clause_loc}/{nested_tag}[{n_idx}]/li[{s_idx}]",
-                                )
-                            )
-                        sub_text = _node_text(sub_li)
-                        sub_num = str(sub_li.get("data-subclause") or s_idx)
-                        m = _LEADING_CLAUSE_PREFIX_RE.match(sub_text)
-                        if m:
-                            marker = m.group(1) or m.group(2)
-                            if marker:
-                                sub_num = marker.translate(_ARABIC_DIGITS_TRANS)
-                        if sub_text:
-                            clauses.append(
-                                ExtractedClause(
-                                    clause_number=clause_num,
-                                    subclause_number=sub_num,
-                                    text=sub_text,
-                                    normalized_text=normalize_arabic_search(sub_text),
-                                    source_locator=f"{clause_loc}/{nested_tag}[{n_idx}]/li[{s_idx}]",
-                                )
-                            )
-                            body_parts.append(sub_text)
-        elif tag in {"p", "div"}:
-            p_text = _node_text(elem)
-            if p_text:
-                m = _LEADING_CLAUSE_PREFIX_RE.match(p_text)
-                clause_num = None
-                if m:
-                    marker = m.group(1) or m.group(2)
-                    if marker:
-                        clause_num = marker.translate(_ARABIC_DIGITS_TRANS)
+        data_clause = li.get("data-clause") if depth == 1 else li.get("data-subclause")
+        if data_clause is not None:
+            norm_data = data_clause.translate(_ARABIC_DIGITS_TRANS).strip()
+            item_num: str | None = norm_data or default_num
+        else:
+            item_num = default_num
+
+        # Walk <li> children strictly in DOM order so trailing text after nested lists stays after subclauses
+        inline_buf: list[str] = []
+        if li.text:
+            inline_buf.append(li.text)
+        emitted_lead = False
+        nested_count = 0
+
+        def _flush_inline_segment(*, force_clause_num: str | None) -> None:
+            nonlocal emitted_lead
+            seg = _clean_dom_text("".join(inline_buf))
+            inline_buf.clear()
+            if not seg:
+                return
+            effective_num = force_clause_num
+            if depth == 1:
+                if data_clause is None and list_tag == "ul":
+                    effective_num = _parse_clause_marker(seg)
                 clauses.append(
                     ExtractedClause(
-                        clause_number=clause_num,
+                        clause_number=effective_num,
                         subclause_number=None,
-                        text=p_text,
-                        normalized_text=normalize_arabic_search(p_text),
-                        source_locator=f"{article_locator}/{tag}",
+                        text=seg,
+                        normalized_text=normalize_arabic_search(seg),
+                        source_locator=li_locator,
                     )
                 )
-                body_parts.append(p_text)
+            else:
+                sub_num = effective_num
+                if li.get("data-subclause") is None:
+                    parsed_sub = _parse_clause_marker(seg)
+                    if parsed_sub is not None:
+                        sub_num = parsed_sub
+                clauses.append(
+                    ExtractedClause(
+                        clause_number=parent_clause_num,
+                        subclause_number=sub_num,
+                        text=seg,
+                        normalized_text=normalize_arabic_search(seg),
+                        source_locator=li_locator,
+                    )
+                )
+            body_parts.append(seg)
+            emitted_lead = True
+
+        for child in li:
+            ctag = child.tag.lower() if isinstance(child.tag, str) else ""
+            if ctag in {"ol", "ul"}:
+                _flush_inline_segment(force_clause_num=item_num)
+                nested_count += 1
+                nested_loc = f"{li_locator}/{ctag}[{nested_count}]"
+                if depth >= 2:
+                    diagnostics.append(
+                        ExtractionDiagnostic(
+                            code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message="Deeply nested clause (>2 levels) requires human review.",
+                            source_locator=nested_loc,
+                        )
+                    )
+                sub_clauses, sub_diags, sub_parts = _extract_list_element(
+                    child,
+                    nested_loc,
+                    parent_clause_num=item_num if depth == 1 else parent_clause_num,
+                    depth=depth + 1,
+                )
+                clauses.extend(sub_clauses)
+                diagnostics.extend(sub_diags)
+                body_parts.extend(sub_parts)
+                if child.tail:
+                    inline_buf.append(child.tail)
+            elif ctag == "br" or ctag == "hr":
+                inline_buf.append("\n")
+                if child.tail:
+                    inline_buf.append(child.tail)
+            elif ctag == "table":
+                _flush_inline_segment(force_clause_num=item_num)
+                t_clauses, t_diags, t_parts = _extract_table(child, f"{li_locator}/table")
+                clauses.extend(t_clauses)
+                diagnostics.extend(t_diags)
+                body_parts.extend(t_parts)
+                if child.tail:
+                    inline_buf.append(child.tail)
+            elif ctag in _BLOCK_TAGS:
+                _flush_inline_segment(force_clause_num=item_num)
+                sub_c, sub_d, sub_p = _extract_content_nodes(
+                    [child], li_locator, start_clause_num=item_num if depth == 1 else None
+                )
+                clauses.extend(sub_c)
+                diagnostics.extend(sub_d)
+                body_parts.extend(sub_p)
+                if child.tail:
+                    inline_buf.append(child.tail)
+            else:
+                inline_buf.append(_collect_inline_text_raw(child))
+                if child.tail:
+                    inline_buf.append(child.tail)
+
+        _flush_inline_segment(force_clause_num=item_num)
 
     return clauses, diagnostics, body_parts
+
+
+def _collect_inline_text_raw(elem: Any) -> str:
+    """Collect raw text/tail inside an inline node preserving <br> as newline without cleaning."""
+    tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
+    if tag in {"br", "hr"}:
+        return "\n"
+    buf: list[str] = []
+    if elem.text:
+        buf.append(elem.text)
+    for child in elem:
+        buf.append(_collect_inline_text_raw(child))
+        if child.tail:
+            buf.append(child.tail)
+    return "".join(buf)
+
+
+def _node_contains_block_children(elem: Any) -> bool:
+    for child in elem:
+        ctag = child.tag.lower() if isinstance(child.tag, str) else ""
+        if ctag in _BLOCK_TAGS or ctag in _UNSUPPORTED_SUBSTANTIVE_TAGS:
+            return True
+        if ctag in _INLINE_PASS_TAGS and _node_contains_block_children(child):
+            return True
+    return False
+
+
+def _extract_content_nodes(
+    items: list[Any | str],
+    article_locator: str,
+    *,
+    skip_heading_elem: Any | None = None,
+    start_clause_num: str | None = None,
+) -> tuple[list[ExtractedClause], list[ExtractionDiagnostic], list[str]]:
+    """Extract clauses, tables, direct text, and block nodes strictly in DOM order."""
+    clauses: list[ExtractedClause] = []
+    diagnostics: list[ExtractionDiagnostic] = []
+    body_parts: list[str] = []
+    counters: dict[str, int] = {}
+
+    def _next_loc(kind: str) -> str:
+        counters[kind] = counters.get(kind, 0) + 1
+        return f"{article_locator}/{kind}[{counters[kind]}]"
+
+    def _emit_text_segment(raw_text: str, loc: str) -> None:
+        cleaned = _clean_dom_text(raw_text)
+        if not cleaned:
+            return
+        clause_num = start_clause_num or _parse_clause_marker(cleaned)
+        clauses.append(
+            ExtractedClause(
+                clause_number=clause_num,
+                subclause_number=None,
+                text=cleaned,
+                normalized_text=normalize_arabic_search(cleaned),
+                source_locator=loc,
+            )
+        )
+        body_parts.append(cleaned)
+
+    inline_buf: list[str] = []
+
+    def _flush_inline(loc: str) -> None:
+        if not inline_buf:
+            return
+        combined = "".join(inline_buf)
+        inline_buf.clear()
+        _emit_text_segment(combined, loc)
+
+    def _walk_element(elem: Any) -> None:
+        if elem is skip_heading_elem:
+            return
+        tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
+        cls = elem.get("class") or ""
+        if tag in {"h1", "h2", "h3", "h4"} or any(
+            c in cls.split() for c in ("article-title", "article-number")
+        ):
+            # Preserve any heading inside explicit body only if it is not the article header itself
+            if tag in {"h2", "h3", "h4"}:
+                status, _, _, _ = _parse_article_heading(
+                    _collect_inline_text(elem), allow_unseparated_title=True
+                )
+                if status != "non_article":
+                    diagnostics.append(
+                        ExtractionDiagnostic(
+                            code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message="Nested article heading found inside explicit article container.",
+                            source_locator=_next_loc(tag),
+                        )
+                    )
+            return
+
+        if tag in {"ol", "ul"}:
+            _flush_inline(_next_loc("text"))
+            c_list, d_list, b_list = _extract_list_element(elem, _next_loc(tag))
+            clauses.extend(c_list)
+            diagnostics.extend(d_list)
+            body_parts.extend(b_list)
+            return
+
+        if tag == "table":
+            _flush_inline(_next_loc("text"))
+            c_tbl, d_tbl, b_tbl = _extract_table(elem, _next_loc("table"))
+            clauses.extend(c_tbl)
+            diagnostics.extend(d_tbl)
+            body_parts.extend(b_tbl)
+            return
+
+        if tag in _UNSUPPORTED_SUBSTANTIVE_TAGS:
+            _flush_inline(_next_loc("text"))
+            loc = _next_loc(tag)
+            txt = _collect_inline_text(elem)
+            if txt:
+                diagnostics.append(
+                    ExtractionDiagnostic(
+                        code="UNSUPPORTED_HTML_STRUCTURE",
+                        severity="quarantine",
+                        detection_basis="structural_check",
+                        message=f"Unsupported substantive HTML element <{tag}> requires human review.",
+                        source_locator=loc,
+                    )
+                )
+                _emit_text_segment(txt, loc)
+            return
+
+        if tag in {"br", "hr"}:
+            inline_buf.append("\n")
+            return
+
+        if tag in _BLOCK_TAGS:
+            _flush_inline(_next_loc("text"))
+            if _node_contains_block_children(elem):
+                sub_items: list[Any | str] = []
+                if elem.text:
+                    sub_items.append(elem.text)
+                for ch in elem:
+                    sub_items.append(ch)
+                    if ch.tail:
+                        sub_items.append(ch.tail)
+                c_sub, d_sub, b_sub = _extract_content_nodes(sub_items, _next_loc(tag))
+                clauses.extend(c_sub)
+                diagnostics.extend(d_sub)
+                body_parts.extend(b_sub)
+            else:
+                txt = _collect_inline_text(elem)
+                _emit_text_segment(txt, _next_loc(tag))
+            return
+
+        if tag in _INLINE_PASS_TAGS or not tag:
+            inline_buf.append(_collect_inline_text_raw(elem))
+            return
+
+        # Unknown tag with substantive content: extract text conservatively and quarantine
+        _flush_inline(_next_loc("text"))
+        loc = _next_loc(tag)
+        txt = _collect_inline_text(elem)
+        if txt:
+            diagnostics.append(
+                ExtractionDiagnostic(
+                    code="UNSUPPORTED_HTML_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message=f"Unrecognized HTML element <{tag}> with substantive text requires review.",
+                    source_locator=loc,
+                )
+            )
+            _emit_text_segment(txt, loc)
+
+    for item in items:
+        if isinstance(item, str):
+            inline_buf.append(item)
+        else:
+            _walk_element(item)
+    _flush_inline(_next_loc("text"))
+
+    return clauses, diagnostics, body_parts
+
+
+def _iter_primary_dom_events(
+    root: Any, explicit_containers: set[Any]
+) -> list[tuple[str, Any, str]]:
+    """Flatten wrapper containers in DOM order without duplicating or skipping content."""
+    events: list[tuple[str, Any, str]] = []
+    counter = 0
+
+    def _has_boundary_descendant(node: Any) -> bool:
+        for desc in node:
+            if desc in explicit_containers:
+                return True
+            dtag = desc.tag.lower() if isinstance(desc.tag, str) else ""
+            if dtag in {"h1", "h2", "h3", "h4"}:
+                return True
+            if dtag in {"div", "section", "main", "header"} and _has_boundary_descendant(desc):
+                return True
+        return False
+
+    def _walk(container: Any, path_prefix: str) -> None:
+        nonlocal counter
+        text_buf: list[str] = []
+
+        def _flush_text() -> None:
+            nonlocal counter
+            if not text_buf:
+                return
+            cleaned = _clean_dom_text("".join(text_buf))
+            text_buf.clear()
+            if cleaned:
+                counter += 1
+                events.append(("text", cleaned, f"{path_prefix}/text[{counter}]"))
+
+        if container.text:
+            text_buf.append(container.text)
+
+        for idx, child in enumerate(container, start=1):
+            ctag = child.tag.lower() if isinstance(child.tag, str) else ""
+            loc = f"{path_prefix}/{ctag or 'node'}[{idx}]"
+            if child in explicit_containers:
+                _flush_text()
+                events.append(("explicit", child, loc))
+            elif ctag == "h1":
+                _flush_text()
+                events.append(("h1", child, loc))
+            elif ctag in {"h2", "h3", "h4"}:
+                _flush_text()
+                events.append(("heading", child, loc))
+            elif ctag in {"div", "section", "main", "header"} and _has_boundary_descendant(child):
+                _flush_text()
+                _walk(child, loc)
+            elif ctag in {"br", "hr"}:
+                text_buf.append("\n")
+            elif ctag in _INLINE_PASS_TAGS:
+                text_buf.append(_collect_inline_text_raw(child))
+            else:
+                _flush_text()
+                events.append(("content", child, loc))
+
+            if child.tail:
+                text_buf.append(child.tail)
+
+        _flush_text()
+
+    _walk(root, "root")
+    return events
+
+
+def _build_articles_and_review_queue(
+    raw_articles_data: list[dict[str, Any]],
+    doc_diagnostics: list[ExtractionDiagnostic],
+    *,
+    source_id: str,
+    document_id: str,
+    snapshot_sha256: str,
+    bundle_method: Literal["html_dom", "pdf_text", "ocr"],
+    measured_fidelity_score: float | None,
+    low_fidelity_diag: ExtractionDiagnostic | None,
+    historical_diag: ExtractionDiagnostic | None,
+) -> tuple[list[ExtractedArticle], list[ExtractionDiagnostic], list[ReviewQueueItem]]:
+    """Shared article-level validation (duplicates, out-of-order, empty) and review-queue builder.
+
+    Guarantees every quarantine diagnostic (article-level, page-level, orphan, and document-level)
+    maps deterministically to review records and article review/eligibility flags.
+    """
+    counts: dict[str, int] = {}
+    for item in raw_articles_data:
+        counts[item["article_number"]] = counts.get(item["article_number"], 0) + 1
+
+    prev_base_int: int | None = None
+    for item in raw_articles_data:
+        m_int = re.match(r"^([0-9]+)", item["article_number"])
+        if m_int:
+            cur_int = int(m_int.group(1))
+            if prev_base_int is not None and cur_int < prev_base_int:
+                item["diags"].append(
+                    ExtractionDiagnostic(
+                        code="UNEXPECTED_ARTICLE_BOUNDARY",
+                        severity="quarantine",
+                        detection_basis="structural_check",
+                        message=(
+                            f"Out-of-order article sequence detected: Article '{item['article_number']}' "
+                            f"follows Article '{prev_base_int}'."
+                        ),
+                        page_number=item.get("page_start"),
+                        source_locator=item["source_locator"],
+                    )
+                )
+            prev_base_int = cur_int
+
+    all_diagnostics: list[ExtractionDiagnostic] = list(doc_diagnostics)
+    articles: list[ExtractedArticle] = []
+    review_queue: list[ReviewQueueItem] = []
+
+    doc_wide_quarantine_diags = [d for d in (low_fidelity_diag, historical_diag) if d is not None]
+    all_diagnostics.extend(doc_wide_quarantine_diags)
+
+    for item in raw_articles_data:
+        art_num = item["article_number"]
+        item_diags: list[ExtractionDiagnostic] = list(item["diags"])
+        if counts[art_num] > 1:
+            item_diags.append(
+                ExtractionDiagnostic(
+                    code="DUPLICATE_ARTICLE_ID",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message=f"Duplicate article identifier '{art_num}' detected; never merged silently.",
+                    page_number=item.get("page_start"),
+                    source_locator=item["source_locator"],
+                )
+            )
+
+        all_diagnostics.extend(item_diags)
+
+        effective_q_diags = [d for d in item_diags if d.severity == "quarantine"]
+        effective_q_diags.extend(doc_wide_quarantine_diags)
+        art_method: Literal["html_dom", "pdf_text", "ocr"] = item.get(
+            "extraction_method", bundle_method
+        )
+        needs_review = bool(effective_q_diags) or art_method == "ocr"
+        reasons = tuple(sorted({d.code for d in effective_q_diags}))
+
+        article_specific_q = [d for d in item_diags if d.severity == "quarantine"]
+        if article_specific_q:
+            grouped_art_q: dict[tuple[str, int | None], list[ExtractionDiagnostic]] = {}
+            for d in article_specific_q:
+                q_loc = d.source_locator or item["source_locator"]
+                q_pg = d.page_number if d.page_number is not None else item.get("page_start")
+                grouped_art_q.setdefault((q_loc, q_pg), []).append(d)
+            for (q_loc, q_pg), q_group in grouped_art_q.items():
+                art_codes = tuple(sorted({d.code for d in q_group}))
+                review_queue.append(
+                    ReviewQueueItem(
+                        review_id=_deterministic_review_id(
+                            source_id,
+                            snapshot_sha256,
+                            art_codes,
+                            q_loc,
+                            q_pg,
+                        ),
+                        document_id=document_id,
+                        source_id=source_id,
+                        snapshot_sha256=snapshot_sha256,
+                        page_number=q_pg,
+                        segment_id=f"article:{art_num}",
+                        diagnostic_codes=art_codes,
+                        diagnostic_summary="; ".join(d.message for d in q_group),
+                        extraction_method=art_method,
+                        source_locator=q_loc,
+                    )
+                )
+
+        articles.append(
+            ExtractedArticle(
+                article_number=art_num,
+                article_title=item["article_title"],
+                text=item["text"],
+                normalized_text=normalize_arabic_search(item["text"]),
+                clauses=item["clauses"],
+                source_locator=item["source_locator"],
+                page_start=item.get("page_start"),
+                page_end=item.get("page_end"),
+                extraction_method=art_method,
+                cmap_corruption_detected=item.get("cmap_corruption_detected", False),
+                cmap_suspicion_detected=item.get("cmap_suspicion_detected", False),
+                extraction_fidelity_score=measured_fidelity_score,
+                review_required=needs_review,
+                review_reasons=reasons,
+                publication_eligibility=(
+                    "QUARANTINED_REVIEW_REQUIRED" if needs_review else "UNREVIEWED_STAGED"
+                ),
+            )
+        )
+
+    # Emit ReviewQueueItem for every document/page/orphan quarantine diagnostic by instance/locus
+    # (never deduplicated solely by diagnostic code!)
+    grouped_doc_diags: dict[tuple[str, int | None], list[ExtractionDiagnostic]] = {}
+    for d in all_diagnostics:
+        if d.severity != "quarantine":
+            continue
+        # Article-specific diagnostics were already queued on that article's source_locator
+        if any(
+            d in item["diags"]
+            or (d.code == "DUPLICATE_ARTICLE_ID" and d.source_locator == item["source_locator"])
+            for item in raw_articles_data
+        ):
+            continue
+        key = (d.source_locator or f"{bundle_method}:document", d.page_number)
+        grouped_doc_diags.setdefault(key, []).append(d)
+
+    for (loc, pg_no), diag_group in grouped_doc_diags.items():
+        codes = tuple(sorted({d.code for d in diag_group}))
+        review_queue.append(
+            ReviewQueueItem(
+                review_id=_deterministic_review_id(source_id, snapshot_sha256, codes, loc, pg_no),
+                document_id=document_id,
+                source_id=source_id,
+                snapshot_sha256=snapshot_sha256,
+                page_number=pg_no,
+                diagnostic_codes=codes,
+                diagnostic_summary="; ".join(d.message for d in diag_group),
+                extraction_method=bundle_method,
+                source_locator=loc,
+            )
+        )
+
+    return articles, all_diagnostics, review_queue
 
 
 def extract_html_bytes(
@@ -495,6 +1487,8 @@ def extract_html_bytes(
     redistribution_clearance: RedistributionClearance,
     source_role: SourceRole = "extraction_primary",
     historical_edition: str | None = None,
+    historical_evidence: HistoricalSourceEvidence | None = None,
+    measured_fidelity_score: float | None = None,
     allow_synthetic: bool = False,
     max_bytes: int = MAX_EXTRACTION_BYTES,
 ) -> ExtractionBundle:
@@ -504,6 +1498,7 @@ def extract_html_bytes(
     is_synthetic = _validate_synthetic_boundary(source_id, document_id, allow_synthetic)
     if is_authoritative and language != "ar":
         raise ValueError("Authoritative sources must be Arabic ('ar')")
+    validated_score = _validate_fidelity_score(measured_fidelity_score)
     if not content:
         raise ExtractionError("Empty HTML content")
     if len(content) > max_bytes:
@@ -514,6 +1509,22 @@ def extract_html_bytes(
         raise ExtractionError("HTML challenge or portal access error page cannot be extracted")
 
     snapshot_sha256 = hashlib.sha256(content).hexdigest().lower()
+    (
+        is_hist,
+        verified_hist,
+        hist_status,
+        hist_src_id,
+        hist_sha,
+        hist_diags,
+    ) = _resolve_historical_classification(
+        historical_edition=historical_edition,
+        historical_evidence=historical_evidence,
+        source_id=source_id,
+        document_id=document_id,
+        snapshot_sha256=snapshot_sha256,
+        is_synthetic=is_synthetic,
+    )
+
     try:
         text_html = content.removeprefix(b"\xef\xbb\xbf").decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -531,11 +1542,11 @@ def extract_html_bytes(
     _enforce_dom_limits(root, max_depth=MAX_DOM_DEPTH, max_nodes=MAX_DOM_NODES)
 
     title_el = root.find(".//title")
-    title = _node_text(title_el) if title_el is not None else None
+    title = _collect_inline_text(title_el) if title_el is not None else None
     body = root.find("body")
     _strip_chrome_iteratively(body)
 
-    # Locate primary statutory container (Layout A/B root)
+    # Locate primary statutory container
     primary_root = body.find(".//main")
     if primary_root is None:
         for candidate in body.iter(*_ARTICLE_CONTAINERS_SELECTOR):
@@ -547,71 +1558,118 @@ def extract_html_bytes(
     if primary_root is None:
         primary_root = body
 
-    headings = tuple(_node_text(h1) for h1 in primary_root.findall(".//h1") if _node_text(h1))
+    headings = tuple(
+        _collect_inline_text(h1) for h1 in primary_root.findall(".//h1") if _collect_inline_text(h1)
+    )
     if not title and headings:
         title = headings[0]
 
-    # Layout A: explicit article container blocks (`section.law-article`, `article.law-article`, `[data-article]`)
-    article_blocks: list[Any] = []
-    for elem in primary_root.iter(*_ARTICLE_CONTAINERS_SELECTOR):
-        cls = elem.get("class") or ""
-        if (
-            elem.get("data-article") is not None
-            or "law-article" in cls.split()
-            or "article-block" in cls.split()
-            or elem.tag.lower() == "article"
-        ):
-            article_blocks.append(elem)
+    # Identify top-level explicit article containers and flag nested ownership ambiguity
+    all_explicit: list[Any] = [
+        elem
+        for elem in primary_root.iter(*_ARTICLE_CONTAINERS_SELECTOR)
+        if _is_explicit_article_container(elem)
+    ]
+    all_explicit_set = set(all_explicit)
+    top_explicit_set: set[Any] = set()
+    nested_explicit_parents: set[Any] = set()
+    for elem in all_explicit:
+        parent_cursor = elem.getparent()
+        ancestor_explicit: Any | None = None
+        while parent_cursor is not None and parent_cursor is not primary_root:
+            if parent_cursor in all_explicit_set:
+                ancestor_explicit = parent_cursor
+            parent_cursor = parent_cursor.getparent()
+        if ancestor_explicit is not None:
+            nested_explicit_parents.add(ancestor_explicit)
+        else:
+            top_explicit_set.add(elem)
 
-    diagnostics: list[ExtractionDiagnostic] = []
+    doc_diagnostics: list[ExtractionDiagnostic] = list(hist_diags)
     raw_articles_data: list[dict[str, Any]] = []
+    explicit_counter = 0
+    heading_counter = 0
+    current_heading_group: dict[str, Any] | None = None
+    in_invalid_heading_scope = False
 
-    if article_blocks:
-        # Detect substantive text or article headings sitting orphaned outside explicit containers
-        article_block_set = set(article_blocks)
-        for child in list(primary_root):
-            if child in article_block_set:
-                continue
-            ctag = child.tag.lower() if isinstance(child.tag, str) else ""
-            if ctag == "h1":
-                continue
-            # Check that none of child's descendants are an article block
-            if any(desc in article_block_set for desc in child.iter()):
-                continue
-            orphan_text = _node_text(child)
-            if orphan_text and (_ARTICLE_HEADING_RE.match(orphan_text) or len(orphan_text) >= 20):
-                diagnostics.append(
+    def _flush_heading_group() -> None:
+        nonlocal current_heading_group
+        if current_heading_group is None:
+            return
+        grp = current_heading_group
+        current_heading_group = None
+        clauses, art_diags, body_parts = _extract_content_nodes(grp["items"], grp["source_locator"])
+        full_text = "\n".join(body_parts).strip()
+        if not full_text:
+            art_diags.append(
+                ExtractionDiagnostic(
+                    code="EMPTY_ARTICLE_BODY",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message=f"Article '{grp['article_number']}' has an empty body.",
+                    source_locator=grp["source_locator"],
+                )
+            )
+        raw_articles_data.append(
+            {
+                "article_number": grp["article_number"],
+                "article_title": grp["article_title"],
+                "text": full_text,
+                "clauses": tuple(clauses),
+                "source_locator": grp["source_locator"],
+                "diags": art_diags,
+            }
+        )
+
+    def _extract_explicit_container(block: Any, dom_loc: str) -> None:
+        nonlocal explicit_counter
+        explicit_counter += 1
+        locator = f"article[{explicit_counter}]"
+        art_diags: list[ExtractionDiagnostic] = []
+
+        if block in nested_explicit_parents:
+            art_diags.append(
+                ExtractionDiagnostic(
+                    code="AMBIGUOUS_ARTICLE_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message="Nested explicit article containers detected; ambiguous article ownership requires review.",
+                    source_locator=locator,
+                )
+            )
+
+        raw_data_art = block.get("data-article")
+        art_num: str | None = None
+        if raw_data_art is not None:
+            art_num = parse_article_identifier(raw_data_art)
+            if art_num is None:
+                art_diags.append(
                     ExtractionDiagnostic(
-                        code="UNEXPECTED_ARTICLE_BOUNDARY",
+                        code="INVALID_ARTICLE_IDENTIFIER",
                         severity="quarantine",
                         detection_basis="structural_check",
-                        message=(
-                            "Orphaned statutory text or heading found outside article containers; "
-                            "requires human boundary review."
-                        ),
-                        source_locator=f"orphan:{ctag}",
+                        message=f"Unsupported or invalid data-article identifier {raw_data_art!r}; cannot accept or invent identifier.",
+                        source_locator=locator,
                     )
                 )
 
-        for idx, block in enumerate(article_blocks, start=1):
-            locator = f"article[{idx}]"
-            data_art = block.get("data-article")
-            heading_el = None
-            for htag in ("h2", "h3", "h4"):
-                heading_el = block.find(f"./{htag}")
-                if heading_el is not None:
-                    break
-            heading_text = _node_text(heading_el) if heading_el is not None else ""
-            art_num: str | None = _normalize_article_num(data_art) if data_art else None
-            art_title: str | None = None
+        heading_el = None
+        for htag in ("h2", "h3", "h4"):
+            heading_el = block.find(f"./{htag}")
+            if heading_el is not None:
+                break
 
-            m = _ARTICLE_HEADING_RE.match(heading_text)
-            if m:
-                parsed_num = _normalize_article_num(m.group(1))
+        heading_text = _collect_inline_text(heading_el) if heading_el is not None else ""
+        art_title: str | None = None
+        if heading_text:
+            h_status, parsed_num, _, trailing = _parse_article_heading(
+                heading_text, allow_unseparated_title=True
+            )
+            if h_status == "valid" and parsed_num is not None:
                 if art_num is None:
                     art_num = parsed_num
                 elif art_num != parsed_num:
-                    diagnostics.append(
+                    art_diags.append(
                         ExtractionDiagnostic(
                             code="AMBIGUOUS_ARTICLE_STRUCTURE",
                             severity="quarantine",
@@ -620,10 +1678,9 @@ def extract_html_bytes(
                             source_locator=locator,
                         )
                     )
-                if m.group(2):
-                    art_title = _clean_dom_text(m.group(2))
-            elif heading_text and art_num is None:
-                diagnostics.append(
+                art_title = trailing
+            elif art_num is None:
+                art_diags.append(
                     ExtractionDiagnostic(
                         code="AMBIGUOUS_ARTICLE_STRUCTURE",
                         severity="quarantine",
@@ -633,219 +1690,170 @@ def extract_html_bytes(
                     )
                 )
 
-            if not art_num:
-                # Never invent missing article numbers! Skip emitting unnumbered record and quarantine.
-                diagnostics.append(
-                    ExtractionDiagnostic(
-                        code="MISSING_ARTICLE_IDENTIFIER",
-                        severity="quarantine",
-                        detection_basis="structural_check",
-                        message="Article block lacks verifiable article identifier; cannot invent number.",
-                        source_locator=locator,
-                    )
-                )
-                continue
-
-            clauses, art_diags, body_parts = _extract_clauses_from_article_elements(
-                list(block), f"{locator}[article={art_num}]"
-            )
-            full_text = "\n".join(body_parts).strip()
-            if not full_text:
-                art_diags.append(
-                    ExtractionDiagnostic(
-                        code="EMPTY_ARTICLE_BODY",
-                        severity="quarantine",
-                        detection_basis="structural_check",
-                        message=f"Article '{art_num}' has an empty body.",
-                        source_locator=locator,
-                    )
-                )
-
-            raw_articles_data.append(
-                {
-                    "article_number": art_num,
-                    "article_title": art_title,
-                    "text": full_text,
-                    "clauses": tuple(clauses),
-                    "source_locator": f"section[data-article='{art_num}']#{idx}",
-                    "diags": art_diags,
-                }
-            )
-    else:
-        # Layout B: heading-delimited statutory sections (h2/h3/h4 headings followed by sibling <p>/<ol>)
-        current_group: dict[str, Any] | None = None
-        for idx, child in enumerate(list(primary_root), start=1):
-            ctag = child.tag.lower() if isinstance(child.tag, str) else ""
-            if ctag in {"h2", "h3", "h4"}:
-                heading_text = _node_text(child)
-                m = _ARTICLE_HEADING_RE.match(heading_text)
-                if m:
-                    if current_group is not None:
-                        raw_articles_data.append(current_group)
-                    art_num = _normalize_article_num(m.group(1))
-                    art_title = _clean_dom_text(m.group(2)) if m.group(2) else None
-                    current_group = {
-                        "article_number": art_num,
-                        "article_title": art_title,
-                        "nodes": [],
-                        "source_locator": f"{ctag}[article={art_num}]#{idx}",
-                    }
-                    continue
-            if current_group is not None:
-                current_group["nodes"].append(child)
-        if current_group is not None:
-            raw_articles_data.append(current_group)
-
-        for grp in raw_articles_data:
-            clauses, art_diags, body_parts = _extract_clauses_from_article_elements(
-                grp.pop("nodes"), grp["source_locator"]
-            )
-            full_text = "\n".join(body_parts).strip()
-            if not full_text:
-                art_diags.append(
-                    ExtractionDiagnostic(
-                        code="EMPTY_ARTICLE_BODY",
-                        severity="quarantine",
-                        detection_basis="structural_check",
-                        message=f"Article '{grp['article_number']}' has an empty body.",
-                        source_locator=grp["source_locator"],
-                    )
-                )
-            grp["text"] = full_text
-            grp["clauses"] = tuple(clauses)
-            grp["diags"] = art_diags
-
-    # Detect duplicate article numbers and out-of-order numeric boundaries (never merge silently!)
-    counts: dict[str, int] = {}
-    for item in raw_articles_data:
-        counts[item["article_number"]] = counts.get(item["article_number"], 0) + 1
-
-    prev_base_int: int | None = None
-    for item in raw_articles_data:
-        m_int = re.match(r"^([0-9]+)", item["article_number"])
-        if m_int:
-            cur_int = int(m_int.group(1))
-            if prev_base_int is not None and cur_int < prev_base_int:
-                diagnostics.append(
-                    ExtractionDiagnostic(
-                        code="UNEXPECTED_ARTICLE_BOUNDARY",
-                        severity="quarantine",
-                        detection_basis="structural_check",
-                        message=(
-                            f"Out-of-order article sequence detected: Article '{item['article_number']}' "
-                            f"follows Article '{prev_base_int}'."
-                        ),
-                        source_locator=item["source_locator"],
-                    )
-                )
-            prev_base_int = cur_int
-
-    articles: list[ExtractedArticle] = []
-    review_queue: list[ReviewQueueItem] = []
-
-    for item in raw_articles_data:
-        art_num = item["article_number"]
-        item_diags: list[ExtractionDiagnostic] = list(item["diags"])
-        if counts[art_num] > 1:
-            item_diags.append(
+        if not art_num:
+            # Never invent missing/invalid article numbers; preserve diagnostics on locator
+            art_diags.append(
                 ExtractionDiagnostic(
-                    code="DUPLICATE_ARTICLE_ID",
+                    code="MISSING_ARTICLE_IDENTIFIER",
                     severity="quarantine",
                     detection_basis="structural_check",
-                    message=f"Duplicate article identifier '{art_num}' detected; never merged silently.",
-                    source_locator=item["source_locator"],
+                    message="Article block lacks verifiable article identifier; cannot invent number.",
+                    source_locator=locator,
                 )
             )
-        diagnostics.extend(item_diags)
-        needs_review = any(d.severity == "quarantine" for d in item_diags)
-        reasons = tuple(sorted({d.code for d in item_diags if d.severity == "quarantine"}))
-        if needs_review:
-            review_queue.append(
-                ReviewQueueItem(
-                    review_id=_deterministic_review_id(
-                        source_id, snapshot_sha256, reasons, item["source_locator"]
-                    ),
-                    document_id=document_id,
-                    source_id=source_id,
-                    snapshot_sha256=snapshot_sha256,
-                    segment_id=f"article:{art_num}",
-                    diagnostic_codes=reasons,
-                    diagnostic_summary="; ".join(
-                        d.message for d in item_diags if d.severity == "quarantine"
-                    ),
-                    extraction_method="html_dom",
-                    source_locator=item["source_locator"],
+            for d in art_diags:
+                doc_diagnostics.append(d.model_copy(update={"source_locator": locator}))
+            return
+
+        # Re-anchor any earlier container-level diagnostics to final article source_locator
+        final_loc = f"section[data-article='{art_num}']#{explicit_counter}"
+        art_diags = [d.model_copy(update={"source_locator": final_loc}) for d in art_diags]
+
+        # Traverse block direct text + child elements + tails in strict DOM order
+        block_items: list[Any | str] = []
+        if block.text:
+            block_items.append(block.text)
+        for ch in block:
+            block_items.append(ch)
+            if ch.tail:
+                block_items.append(ch.tail)
+
+        clauses, body_diags, body_parts = _extract_content_nodes(
+            block_items, final_loc, skip_heading_elem=heading_el
+        )
+        art_diags.extend(body_diags)
+        full_text = "\n".join(body_parts).strip()
+        if not full_text:
+            art_diags.append(
+                ExtractionDiagnostic(
+                    code="EMPTY_ARTICLE_BODY",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message=f"Article '{art_num}' has an empty body.",
+                    source_locator=final_loc,
                 )
             )
 
-        articles.append(
-            ExtractedArticle(
-                article_number=art_num,
-                article_title=item["article_title"],
-                text=item["text"],
-                normalized_text=normalize_arabic_search(item["text"]),
-                clauses=item["clauses"],
-                source_locator=item["source_locator"],
-                extraction_method="html_dom",
-                review_required=needs_review,
-                review_reasons=reasons,
-                publication_eligibility=(
-                    "QUARANTINED_REVIEW_REQUIRED" if needs_review else "UNREVIEWED_STAGED"
-                ),
-            )
+        raw_articles_data.append(
+            {
+                "article_number": art_num,
+                "article_title": art_title,
+                "text": full_text,
+                "clauses": tuple(clauses),
+                "source_locator": final_loc,
+                "diags": art_diags,
+            }
         )
 
-    if not articles:
-        has_body_text = bool(_node_text(primary_root))
-        code = "UNSUPPORTED_HTML_LAYOUT" if has_body_text else "MISSING_STATUTORY_STRUCTURE"
-        diag = ExtractionDiagnostic(
-            code=code,
+    dom_events = _iter_primary_dom_events(primary_root, top_explicit_set)
+    for kind, payload, loc in dom_events:
+        if kind == "explicit":
+            _flush_heading_group()
+            in_invalid_heading_scope = False
+            _extract_explicit_container(payload, loc)
+        elif kind == "h1":
+            _flush_heading_group()
+            in_invalid_heading_scope = False
+        elif kind == "heading":
+            heading_text = _collect_inline_text(payload)
+            h_status, parsed_num, _, trailing = _parse_article_heading(
+                heading_text, allow_unseparated_title=True
+            )
+            if h_status == "valid" and parsed_num is not None:
+                _flush_heading_group()
+                in_invalid_heading_scope = False
+                heading_counter += 1
+                htag = payload.tag.lower() if isinstance(payload.tag, str) else "h2"
+                current_heading_group = {
+                    "article_number": parsed_num,
+                    "article_title": trailing,
+                    "items": [],
+                    "source_locator": f"{htag}[article={parsed_num}]#{heading_counter}",
+                }
+            elif h_status == "invalid_article":
+                _flush_heading_group()
+                in_invalid_heading_scope = True
+                doc_diagnostics.append(
+                    ExtractionDiagnostic(
+                        code="INVALID_ARTICLE_IDENTIFIER",
+                        severity="quarantine",
+                        detection_basis="structural_check",
+                        message=f"Ambiguous or unsupported article heading '{heading_text}' requires human review.",
+                        source_locator=loc,
+                    )
+                )
+            else:
+                # Non-article structural heading (e.g. Chapter / Section heading)
+                _flush_heading_group()
+                in_invalid_heading_scope = False
+        elif kind in {"content", "text"}:
+            if current_heading_group is not None:
+                current_heading_group["items"].append(payload)
+            else:
+                orphan_text = payload if isinstance(payload, str) else _collect_inline_text(payload)
+                if orphan_text:
+                    reason_msg = (
+                        "Substantive statutory text under ambiguous/invalid article heading requires human review."
+                        if in_invalid_heading_scope
+                        else "Orphaned statutory text or element found outside article containers; requires human boundary review."
+                    )
+                    doc_diagnostics.append(
+                        ExtractionDiagnostic(
+                            code="UNEXPECTED_ARTICLE_BOUNDARY",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message=reason_msg,
+                            source_locator=loc,
+                        )
+                    )
+
+    _flush_heading_group()
+
+    low_fidelity_diag: ExtractionDiagnostic | None = None
+    if validated_score is not None and validated_score < EXTRACTION_FIDELITY_THRESHOLD:
+        low_fidelity_diag = ExtractionDiagnostic(
+            code="LOW_EXTRACTION_FIDELITY",
             severity="quarantine",
             detection_basis="structural_check",
-            message="No recognizable statutory article containers or headings found in HTML DOM.",
-            source_locator="html/body",
+            message=(
+                f"Measured extraction fidelity score {validated_score:.3f} is below "
+                f"RV-03 threshold {EXTRACTION_FIDELITY_THRESHOLD:.2f}."
+            ),
+            source_locator="html:document",
         )
-        diagnostics.append(diag)
-        review_queue.append(
-            ReviewQueueItem(
-                review_id=_deterministic_review_id(
-                    source_id, snapshot_sha256, (code,), "html/body"
-                ),
-                document_id=document_id,
-                source_id=source_id,
-                snapshot_sha256=snapshot_sha256,
-                diagnostic_codes=(code,),
-                diagnostic_summary=diag.message,
-                extraction_method="html_dom",
+
+    historical_diag = hist_diags[0] if hist_diags else None
+    remaining_doc_diags = [d for d in doc_diagnostics if d not in hist_diags]
+
+    if not raw_articles_data:
+        has_body_text = bool(_collect_inline_text(primary_root))
+        code = "UNSUPPORTED_HTML_LAYOUT" if has_body_text else "MISSING_STATUTORY_STRUCTURE"
+        remaining_doc_diags.append(
+            ExtractionDiagnostic(
+                code=code,
+                severity="quarantine",
+                detection_basis="structural_check",
+                message="No recognizable statutory article containers or headings found in HTML DOM.",
                 source_locator="html/body",
             )
         )
 
-    doc_q_diags = [d for d in diagnostics if d.severity == "quarantine"]
-    queued_codes = {code for item in review_queue for code in item.diagnostic_codes}
-    missing_doc_diags = [d for d in doc_q_diags if d.code not in queued_codes]
-    if missing_doc_diags:
-        doc_codes = tuple(sorted({d.code for d in missing_doc_diags}))
-        review_queue.append(
-            ReviewQueueItem(
-                review_id=_deterministic_review_id(
-                    source_id, snapshot_sha256, doc_codes, "html:document"
-                ),
-                document_id=document_id,
-                source_id=source_id,
-                snapshot_sha256=snapshot_sha256,
-                diagnostic_codes=doc_codes,
-                diagnostic_summary="; ".join(d.message for d in missing_doc_diags),
-                extraction_method="html_dom",
-                source_locator=missing_doc_diags[0].source_locator or "html:document",
-            )
-        )
+    articles, all_diagnostics, review_queue = _build_articles_and_review_queue(
+        raw_articles_data,
+        remaining_doc_diags,
+        source_id=source_id,
+        document_id=document_id,
+        snapshot_sha256=snapshot_sha256,
+        bundle_method="html_dom",
+        measured_fidelity_score=validated_score,
+        low_fidelity_diag=low_fidelity_diag,
+        historical_diag=historical_diag,
+    )
 
-    requires_review = bool(review_queue) or bool(doc_q_diags)
-    is_hist = historical_edition == "gazette_712_2021_original"
+    requires_review = bool(review_queue) or any(d.severity == "quarantine" for d in all_diagnostics)
 
     bundle_dict: dict[str, Any] = {
-        "schema_version": "5.2.2-intermediate.1",
+        "schema_version": "5.2.2-intermediate.2",
         "document_id": document_id,
         "source_id": source_id,
         "snapshot_sha256": snapshot_sha256,
@@ -858,23 +1866,25 @@ def extract_html_bytes(
         "source_role": source_role,
         "is_historical_unamended_source": is_hist,
         "historical_source_edition": historical_edition,
+        "requested_historical_edition": historical_edition,
+        "verified_historical_lineage": verified_hist,
+        "historical_provenance_status": hist_status,
+        "historical_evidence_source_id": hist_src_id,
+        "historical_evidence_snapshot_sha256": hist_sha,
         "is_synthetic_fixture": is_synthetic,
         "title": title,
         "headings": headings,
         "articles": tuple(articles),
         "pages": (),
-        "diagnostics": tuple(diagnostics),
+        "diagnostics": tuple(all_diagnostics),
         "review_queue": tuple(review_queue),
         "cmap_corruption_detected": False,
         "cmap_suspicion_detected": False,
         "ocr_required": False,
         "requires_human_review": requires_review,
-        "extraction_fidelity_score_summary": None,
-        "canonical_output_sha256": "0" * 64,
+        "extraction_fidelity_score_summary": validated_score,
     }
-    temp_bundle = ExtractionBundle(**bundle_dict)
-    digest = _compute_bundle_canonical_hash(temp_bundle.model_dump(mode="json"))
-    return temp_bundle.model_copy(update={"canonical_output_sha256": digest})
+    return _finalize_bundle(bundle_dict)
 
 
 def analyze_pdf_page_cmap(
@@ -890,11 +1900,18 @@ def analyze_pdf_page_cmap(
 
     Distinguishes:
     - Direct observation (`detection_basis="direct_observation"`): replacement chars (U+FFFD),
-      Private Use Area glyphs, NUL/control characters, or contextual Arabic Presentation Forms.
-    - Heuristic suspicion (`detection_basis="heuristic_suspicion"`): empty text on image/vector pages,
-      abnormal char distribution on Arabic pages, or ambiguous multi-column reading order.
+      Private Use Area glyphs, or unexpected ASCII NUL/control characters that directly indicate
+      an encoding/mapping failure.
+    - Heuristic suspicion (`detection_basis="heuristic_suspicion"`): empty text on image/vector
+      pages (`OCR_REQUIRED`), contextual Arabic Presentation Forms without independent mapping
+      proof (excluding BOM `U+FEFF` and valid compatibility/honorific ligatures), abnormal
+      mojibake/noise distributions, or ambiguous multi-column reading order.
 
-    Note: Clean heuristic analysis never mathematically proves absence of subtle CMap swaps.
+    Heuristic Limitations:
+    - Clean heuristic checks never prove absence of subtle semantic glyph swaps.
+    - Contextual presentation forms can arise from legacy font shaping without broken meaning,
+      so alone they trigger `cmap_suspicion_detected=True` and human review rather than claiming
+      definite mapping corruption unless accompanied by direct corruption markers.
     """
     diagnostics: list[ExtractionDiagnostic] = []
     direct_corruption = False
@@ -902,7 +1919,7 @@ def analyze_pdf_page_cmap(
     ocr_required = False
     locator = f"pdf:page={page_number}"
 
-    # 1. Directly observed corruption markers
+    # 1. Directly observed encoding/mapping corruption markers
     if "\ufffd" in raw_text:
         direct_corruption = True
         diagnostics.append(
@@ -942,24 +1959,36 @@ def analyze_pdf_page_cmap(
             )
         )
 
-    pres_b_count = sum(1 for ch in raw_text if 0xFE70 <= ord(ch) <= 0xFEFF)
-    pres_a_count = sum(
-        1 for ch in raw_text if 0xFB50 <= ord(ch) <= 0xFDFF and ch not in ("\ufd3e", "\ufd3f")
+    # 2. Contextual Arabic Presentation Forms (exclude U+FEFF BOM and valid compatibility ligatures)
+    # Valid compatibility/honorific ligatures: U+FD3E/U+FD3F, U+FDF0..U+FDFD, and standalone Lam-Alef U+FEFB/U+FEFC
+    _valid_compat_ligatures = frozenset({"\ufd3e", "\ufd3f", "\ufefb", "\ufefc"})
+    contextual_pres_b = sum(
+        1 for ch in raw_text if 0xFE70 <= ord(ch) <= 0xFEFE and ch not in _valid_compat_ligatures
     )
-    if pres_b_count >= 1 or pres_a_count >= 3:
-        direct_corruption = True
+    contextual_pres_a = sum(
+        1
+        for ch in raw_text
+        if 0xFB50 <= ord(ch) <= 0xFDFF
+        and not (0xFDF0 <= ord(ch) <= 0xFDFD)
+        and ch not in _valid_compat_ligatures
+    )
+    if contextual_pres_b >= 1 or contextual_pres_a >= 3:
+        suspicion = True
         diagnostics.append(
             ExtractionDiagnostic(
-                code="CMAP_PRESENTATION_FORM_CORRUPTION",
+                code="CMAP_PRESENTATION_FORM_SUSPICION",
                 severity="quarantine",
-                detection_basis="direct_observation",
-                message=f"Arabic contextual presentation-form glyphs observed on page {page_number} (ToUnicode CMap defect).",
+                detection_basis="heuristic_suspicion",
+                message=(
+                    f"Contextual Arabic presentation-form glyphs observed on page {page_number}; "
+                    "possible ToUnicode CMap shaping artifact requiring human review."
+                ),
                 page_number=page_number,
                 source_locator=locator,
             )
         )
 
-    # 2. Heuristic checks (scanned page -> OCR, mojibake distribution, column overlap)
+    # 3. Heuristic checks (scanned/inline-image page -> OCR, mojibake distribution, column overlap)
     stripped = raw_text.strip()
     if not stripped and (image_count > 0 or drawing_count > 0):
         ocr_required = True
@@ -975,15 +2004,19 @@ def analyze_pdf_page_cmap(
             )
         )
     elif language == "ar" and len(stripped) >= 10:
-        non_ws = [ch for ch in stripped if not ch.isspace()]
+        non_ws = [ch for ch in stripped if not ch.isspace() and ch != "\ufeff"]
         arabic_count = sum(1 for ch in non_ws if 0x0600 <= ord(ch) <= 0x06FF)
         latin1_mojibake = sum(1 for ch in non_ws if 0x00C0 <= ord(ch) <= 0x00FF)
         symbol_count = sum(
             1
             for ch in non_ws
-            if not (ch.isalnum() or 0x0600 <= ord(ch) <= 0x06FF or ch in ".,;:()-/\"'،؛؟٪")
+            if not (
+                ch.isalnum()
+                or 0x0600 <= ord(ch) <= 0x06FF
+                or 0xFDF0 <= ord(ch) <= 0xFDFD
+                or ch in ".,;:()-/\"'،؛؟٪﴿﴾"
+            )
         )
-        # Distinguish clean bilingual pages (real ASCII words) from broken CMap garbled noise
         english_words = re.findall(r"[A-Za-z]{2,}", stripped)
         if latin1_mojibake >= 3 and (latin1_mojibake / max(len(non_ws), 1)) > 0.15:
             suspicion = True
@@ -1049,6 +2082,14 @@ def _page_has_ambiguous_columns(page_dict: dict[str, Any]) -> bool:
     return False
 
 
+def _count_page_visual_images(page: Any, page_dict: dict[str, Any]) -> int:
+    """Count displayed XRef and inline images on a PDF page."""
+    xref_images = len(page.get_images(full=False))
+    info_images = len(page.get_image_info(xrefs=True))
+    block_images = sum(1 for block in page_dict.get("blocks", ()) if block.get("type") == 1)
+    return max(xref_images, info_images, block_images)
+
+
 def extract_pdf_bytes(
     content: bytes,
     *,
@@ -1060,17 +2101,19 @@ def extract_pdf_bytes(
     redistribution_clearance: RedistributionClearance,
     source_role: SourceRole = "extraction_primary",
     historical_edition: str | None = None,
+    historical_evidence: HistoricalSourceEvidence | None = None,
     measured_fidelity_score: float | None = None,
     ocr_text_override: dict[int, str] | None = None,
     allow_synthetic: bool = False,
     max_bytes: int = MAX_EXTRACTION_BYTES,
 ) -> ExtractionBundle:
-    """Fallback PDF extraction via PyMuPDF with CMap corruption and OCR review gating."""
+    """Fallback PDF extraction via PyMuPDF with multi-page continuity, CMap gate, and OCR review."""
     import pymupdf
 
     is_synthetic = _validate_synthetic_boundary(source_id, document_id, allow_synthetic)
     if is_authoritative and language != "ar":
         raise ValueError("Authoritative sources must be Arabic ('ar')")
+    validated_score = _validate_fidelity_score(measured_fidelity_score)
     if not content:
         raise ExtractionError("Empty PDF content")
     if len(content) > max_bytes:
@@ -1078,10 +2121,22 @@ def extract_pdf_bytes(
     if not re.match(rb"%PDF-[12]\.[0-9][\r\n]", content) or not content.rstrip().endswith(b"%%EOF"):
         raise ExtractionError("Malformed or truncated PDF missing header or %%EOF trailer")
 
-    if measured_fidelity_score is not None and not (0.0 <= measured_fidelity_score <= 1.0):
-        raise ValueError("measured_fidelity_score must lie in [0.0, 1.0]")
-
     snapshot_sha256 = hashlib.sha256(content).hexdigest().lower()
+    (
+        is_hist,
+        verified_hist,
+        hist_status,
+        hist_src_id,
+        hist_sha,
+        hist_diags,
+    ) = _resolve_historical_classification(
+        historical_edition=historical_edition,
+        historical_evidence=historical_evidence,
+        source_id=source_id,
+        document_id=document_id,
+        snapshot_sha256=snapshot_sha256,
+        is_synthetic=is_synthetic,
+    )
 
     try:
         doc = pymupdf.open(stream=content, filetype="pdf")
@@ -1089,12 +2144,11 @@ def extract_pdf_bytes(
         raise ExtractionError(f"Malformed PDF document: {exc}") from exc
 
     pages_out: list[PageExtraction] = []
-    all_diagnostics: list[ExtractionDiagnostic] = []
-    review_queue: list[ReviewQueueItem] = []
+    doc_diagnostics: list[ExtractionDiagnostic] = list(hist_diags)
     any_corrupt = False
     any_suspect = False
     any_ocr_req = False
-    ocr_used = False
+    ocr_pages: set[int] = set()
     total_text_bytes = 0
 
     with doc:
@@ -1102,6 +2156,21 @@ def extract_pdf_bytes(
             raise ExtractionError("Malformed, encrypted, or empty PDF document")
         if doc.page_count > MAX_PDF_PAGES:
             raise ExtractionError(f"PDF exceeds maximum page limit ({MAX_PDF_PAGES})")
+
+        if ocr_text_override is not None:
+            if not isinstance(ocr_text_override, dict):
+                raise ExtractionError(
+                    "ocr_text_override must be a mapping of 1-based page numbers to text"
+                )
+            for p_key, p_val in ocr_text_override.items():
+                if isinstance(p_key, bool) or not isinstance(p_key, int):
+                    raise ExtractionError(f"Invalid OCR override page identifier: {p_key!r}")
+                if p_key < 1 or p_key > doc.page_count:
+                    raise ExtractionError(
+                        f"OCR override page {p_key} is out of range for {doc.page_count}-page PDF"
+                    )
+                if not isinstance(p_val, str):
+                    raise ExtractionError(f"OCR override text for page {p_key} must be a string")
 
         for page_index in range(doc.page_count):
             page_num = page_index + 1
@@ -1113,9 +2182,10 @@ def extract_pdf_bytes(
                     f"Extracted PDF text exceeds maximum limit ({MAX_PDF_EXTRACTED_TEXT_BYTES} bytes)"
                 )
 
-            image_count = len(page.get_images(full=False))
+            page_dict = page.get_text("dict")
+            image_count = _count_page_visual_images(page, page_dict)
             drawing_count = len(page.get_drawings())
-            ambiguous_cols = _page_has_ambiguous_columns(page.get_text("dict"))
+            ambiguous_cols = _page_has_ambiguous_columns(page_dict)
 
             corrupt, suspect, ocr_req, page_diags = analyze_pdf_page_cmap(
                 page_num,
@@ -1126,29 +2196,60 @@ def extract_pdf_bytes(
                 reading_order_ambiguous=ambiguous_cols,
             )
 
-            # Check explicit caller-supplied OCR output if scanned page had no text layer
             effective_text = raw_text
-            if ocr_req and ocr_text_override and page_num in ocr_text_override:
-                ocr_used = True
-                ocr_req = False
-                effective_text = ocr_text_override[page_num]
-                # Replace OCR_REQUIRED with OCR_USED_REVIEW_REQUIRED (still strictly quarantined!)
-                page_diags = [d for d in page_diags if d.code != "OCR_REQUIRED"]
-                page_diags.append(
-                    ExtractionDiagnostic(
-                        code="OCR_USED_REVIEW_REQUIRED",
-                        severity="quarantine",
-                        detection_basis="structural_check",
-                        message=f"OCR text supplied for scanned page {page_num}; mandatory RV-03 human review required.",
-                        page_number=page_num,
-                        source_locator=f"pdf:page={page_num}",
+            if ocr_text_override is not None and page_num in ocr_text_override:
+                override_text = ocr_text_override[page_num]
+                if not override_text.strip():
+                    # Blank/whitespace-only OCR override must NOT clear OCR-required status
+                    ocr_req = True
+                    suspect = True
+                    page_diags.append(
+                        ExtractionDiagnostic(
+                            code="OCR_OVERRIDE_BLANK",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message=(
+                                f"Blank or whitespace-only OCR override supplied for page {page_num}; "
+                                "OCR remains required."
+                            ),
+                            page_number=page_num,
+                            source_locator=f"pdf:page={page_num}",
+                        )
                     )
-                )
+                elif ocr_req:
+                    ocr_pages.add(page_num)
+                    ocr_req = False
+                    effective_text = override_text
+                    page_diags = [d for d in page_diags if d.code != "OCR_REQUIRED"]
+                    page_diags.append(
+                        ExtractionDiagnostic(
+                            code="OCR_USED_REVIEW_REQUIRED",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message=f"OCR text supplied for scanned page {page_num}; mandatory RV-03 human review required.",
+                            page_number=page_num,
+                            source_locator=f"pdf:page={page_num}",
+                        )
+                    )
+                else:
+                    # Non-OCR page received an override; reject silent replacement without review
+                    page_diags.append(
+                        ExtractionDiagnostic(
+                            code="OCR_OVERRIDE_UNEXPECTED",
+                            severity="quarantine",
+                            detection_basis="structural_check",
+                            message=(
+                                f"OCR override supplied for page {page_num} which already has an embedded text layer."
+                            ),
+                            page_number=page_num,
+                            source_locator=f"pdf:page={page_num}",
+                        )
+                    )
 
             any_corrupt = any_corrupt or corrupt
             any_suspect = any_suspect or suspect
             any_ocr_req = any_ocr_req or ocr_req
-            all_diagnostics.extend(page_diags)
+            doc_diagnostics.extend(page_diags)
 
             pages_out.append(
                 PageExtraction(
@@ -1165,126 +2266,196 @@ def extract_pdf_bytes(
                 )
             )
 
-    if (
-        measured_fidelity_score is not None
-        and measured_fidelity_score < EXTRACTION_FIDELITY_THRESHOLD
-    ):
-        all_diagnostics.append(
-            ExtractionDiagnostic(
-                code="LOW_EXTRACTION_FIDELITY",
-                severity="quarantine",
-                detection_basis="structural_check",
-                message=(
-                    f"Measured extraction fidelity score {measured_fidelity_score:.3f} is below "
-                    f"RV-03 threshold {EXTRACTION_FIDELITY_THRESHOLD:.2f}."
-                ),
-                source_locator="pdf:document",
-            )
+    low_fidelity_diag: ExtractionDiagnostic | None = None
+    if validated_score is not None and validated_score < EXTRACTION_FIDELITY_THRESHOLD:
+        low_fidelity_diag = ExtractionDiagnostic(
+            code="LOW_EXTRACTION_FIDELITY",
+            severity="quarantine",
+            detection_basis="structural_check",
+            message=(
+                f"Measured extraction fidelity score {validated_score:.3f} is below "
+                f"RV-03 threshold {EXTRACTION_FIDELITY_THRESHOLD:.2f}."
+            ),
+            source_locator="pdf:document",
         )
 
-    extraction_method: Literal["pdf_text", "ocr"] = "ocr" if ocr_used else "pdf_text"
-    quarantine_codes = tuple(
-        sorted({d.code for d in all_diagnostics if d.severity == "quarantine"})
-    )
-    needs_review = bool(quarantine_codes) or ocr_used or any_corrupt or any_suspect or any_ocr_req
+    # Multi-page stateful article extraction across page boundaries (F-01 / F-05)
+    raw_articles_data: list[dict[str, Any]] = []
+    page_by_num = {pg.page_number: pg for pg in pages_out}
+    active: dict[str, Any] | None = None
+    in_ambiguous_gap = False
+    pdf_article_seq = 0
 
-    # Build conservative article/segment records from extracted page text (without inventing numbers)
-    articles: list[ExtractedArticle] = []
-    for pg in pages_out:
-        cleaned = _clean_dom_text(pg.raw_text)
-        if not cleaned:
-            continue
-        lines = cleaned.split("\n")
-        current_art: str | None = None
-        current_title: str | None = None
-        buf: list[str] = []
+    def _flush_active_pdf_article() -> None:
+        nonlocal active, pdf_article_seq
+        if active is None:
+            return
+        pdf_article_seq += 1
+        art_no = active["article_number"]
+        art_title = active["article_title"]
+        sep = active["sep"]
+        buf_lines: list[str] = active["buf"]
+        pages_used: list[int] = active["pages_used"]
+        p_start = active["page_start"]
+        p_end = active["page_end"]
+        loc = f"pdf:page={p_start}:article={art_no}#{pdf_article_seq}"
 
-        def _flush(art_no: str, art_t: str | None, body_lines: list[str], p_no: int) -> None:
-            txt = "\n".join(body_lines).strip()
-            pg_codes = tuple(
-                sorted(
-                    {d.code for d in pg.diagnostics if d.severity == "quarantine"}
-                    | set(quarantine_codes)
-                )
-            )
-            seg_review = bool(pg_codes) or ocr_used
-            articles.append(
-                ExtractedArticle(
-                    article_number=art_no,
-                    article_title=art_t,
-                    text=txt,
-                    normalized_text=normalize_arabic_search(txt),
-                    clauses=(),
-                    source_locator=f"pdf:page={p_no}:article={art_no}",
-                    page_start=p_no,
-                    page_end=p_no,
-                    extraction_method=extraction_method,
-                    cmap_corruption_detected=pg.cmap_corruption_detected,
-                    cmap_suspicion_detected=pg.cmap_suspicion_detected,
-                    extraction_fidelity_score=measured_fidelity_score,
-                    review_required=seg_review,
-                    review_reasons=pg_codes,
-                    publication_eligibility=(
-                        "QUARANTINED_REVIEW_REQUIRED" if seg_review else "UNREVIEWED_STAGED"
-                    ),
-                )
-            )
+        if not buf_lines and art_title and sep == ":":
+            # Single-line "Article 51(2): Body text." without subsequent lines
+            txt = art_title
+            art_title = None
+        else:
+            txt = "\n".join(buf_lines).strip()
 
-        for ln in lines:
-            m = _ARTICLE_HEADING_RE.match(ln)
-            if m:
-                if current_art is not None:
-                    _flush(current_art, current_title, buf, pg.page_number)
-                current_art = _normalize_article_num(m.group(1))
-                current_title = _clean_dom_text(m.group(2)) if m.group(2) else None
-                buf = []
-            elif current_art is not None:
-                buf.append(ln)
-        if current_art is not None:
-            _flush(current_art, current_title, buf, pg.page_number)
-
-    if needs_review:
-        for pg in pages_out:
-            pg_q = tuple(sorted({d.code for d in pg.diagnostics if d.severity == "quarantine"}))
-            if pg_q:
-                loc = f"pdf:page={pg.page_number}"
-                review_queue.append(
-                    ReviewQueueItem(
-                        review_id=_deterministic_review_id(source_id, snapshot_sha256, pg_q, loc),
-                        document_id=document_id,
-                        source_id=source_id,
-                        snapshot_sha256=snapshot_sha256,
-                        page_number=pg.page_number,
-                        diagnostic_codes=pg_q,
-                        diagnostic_summary="; ".join(
-                            d.message for d in pg.diagnostics if d.severity == "quarantine"
-                        ),
-                        extraction_method=extraction_method,
-                        source_locator=loc,
-                    )
-                )
-        if not review_queue:
-            loc = "pdf:document"
-            review_queue.append(
-                ReviewQueueItem(
-                    review_id=_deterministic_review_id(
-                        source_id, snapshot_sha256, quarantine_codes, loc
-                    ),
-                    document_id=document_id,
-                    source_id=source_id,
-                    snapshot_sha256=snapshot_sha256,
-                    diagnostic_codes=quarantine_codes,
-                    diagnostic_summary="; ".join(
-                        d.message for d in all_diagnostics if d.severity == "quarantine"
-                    ),
-                    extraction_method=extraction_method,
+        art_diags: list[ExtractionDiagnostic] = []
+        for pno in sorted(set(pages_used)):
+            pg = page_by_num[pno]
+            for d in pg.diagnostics:
+                if d.severity == "quarantine":
+                    art_diags.append(d)
+        if not txt:
+            art_diags.append(
+                ExtractionDiagnostic(
+                    code="EMPTY_ARTICLE_BODY",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message=f"Article '{art_no}' has an empty body.",
+                    page_number=p_start,
                     source_locator=loc,
                 )
             )
 
-    is_hist = historical_edition == "gazette_712_2021_original"
+        art_method: Literal["pdf_text", "ocr"] = (
+            "ocr" if any(pno in ocr_pages for pno in pages_used) else "pdf_text"
+        )
+        raw_articles_data.append(
+            {
+                "article_number": art_no,
+                "article_title": art_title,
+                "text": txt,
+                "clauses": (),
+                "source_locator": loc,
+                "page_start": p_start,
+                "page_end": p_end,
+                "extraction_method": art_method,
+                "cmap_corruption_detected": any(
+                    page_by_num[p].cmap_corruption_detected for p in pages_used
+                ),
+                "cmap_suspicion_detected": any(
+                    page_by_num[p].cmap_suspicion_detected for p in pages_used
+                ),
+                "diags": art_diags,
+            }
+        )
+        active = None
+
+    for pg in pages_out:
+        cleaned = _clean_dom_text(pg.raw_text)
+        if not cleaned:
+            continue
+        for ln in cleaned.split("\n"):
+            h_status, parsed_num, sep, trailing = _parse_article_heading(
+                ln, allow_unseparated_title=False
+            )
+            if h_status == "valid" and parsed_num is not None:
+                _flush_active_pdf_article()
+                in_ambiguous_gap = False
+                active = {
+                    "article_number": parsed_num,
+                    "article_title": trailing,
+                    "sep": sep,
+                    "buf": [],
+                    "page_start": pg.page_number,
+                    "page_end": pg.page_number,
+                    "pages_used": [pg.page_number],
+                }
+            elif h_status == "invalid_article":
+                _flush_active_pdf_article()
+                in_ambiguous_gap = True
+                doc_diagnostics.append(
+                    ExtractionDiagnostic(
+                        code="INVALID_ARTICLE_IDENTIFIER",
+                        severity="quarantine",
+                        detection_basis="structural_check",
+                        message=f"Ambiguous or unsupported article heading '{ln}' on page {pg.page_number}.",
+                        page_number=pg.page_number,
+                        source_locator=f"pdf:page={pg.page_number}",
+                    )
+                )
+            elif active is not None:
+                active["buf"].append(ln)
+                active["page_end"] = pg.page_number
+                if pg.page_number not in active["pages_used"]:
+                    active["pages_used"].append(pg.page_number)
+            else:
+                # Substantive text before first valid article or following an ambiguous heading
+                doc_diagnostics.append(
+                    ExtractionDiagnostic(
+                        code="UNRESOLVED_CONTINUATION"
+                        if in_ambiguous_gap
+                        else "UNEXPECTED_ARTICLE_BOUNDARY",
+                        severity="quarantine",
+                        detection_basis="structural_check",
+                        message=(
+                            f"Orphaned or unresolved statutory text on page {pg.page_number} outside any valid article heading."
+                        ),
+                        page_number=pg.page_number,
+                        source_locator=f"pdf:page={pg.page_number}",
+                    )
+                )
+
+    _flush_active_pdf_article()
+
+    if not raw_articles_data:
+        has_any_text = any(bool(_clean_dom_text(pg.raw_text)) for pg in pages_out)
+        if has_any_text:
+            doc_diagnostics.append(
+                ExtractionDiagnostic(
+                    code="MISSING_STATUTORY_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message="No recognizable statutory article headings found across PDF pages.",
+                    source_locator="pdf:document",
+                )
+            )
+        elif not any(d.severity == "quarantine" for d in doc_diagnostics):
+            doc_diagnostics.append(
+                ExtractionDiagnostic(
+                    code="MISSING_STATUTORY_STRUCTURE",
+                    severity="quarantine",
+                    detection_basis="structural_check",
+                    message="PDF contains no extractable text or recognizable visual structure.",
+                    source_locator="pdf:document",
+                )
+            )
+
+    bundle_method: Literal["pdf_text", "ocr"] = "ocr" if ocr_pages else "pdf_text"
+    historical_diag = hist_diags[0] if hist_diags else None
+    remaining_doc_diags = [d for d in doc_diagnostics if d not in hist_diags]
+
+    articles, all_diagnostics, review_queue = _build_articles_and_review_queue(
+        raw_articles_data,
+        remaining_doc_diags,
+        source_id=source_id,
+        document_id=document_id,
+        snapshot_sha256=snapshot_sha256,
+        bundle_method=bundle_method,
+        measured_fidelity_score=validated_score,
+        low_fidelity_diag=low_fidelity_diag,
+        historical_diag=historical_diag,
+    )
+
+    requires_review = (
+        bool(review_queue)
+        or bool(ocr_pages)
+        or any_corrupt
+        or any_suspect
+        or any_ocr_req
+        or any(d.severity == "quarantine" for d in all_diagnostics)
+    )
+
     bundle_dict: dict[str, Any] = {
-        "schema_version": "5.2.2-intermediate.1",
+        "schema_version": "5.2.2-intermediate.2",
         "document_id": document_id,
         "source_id": source_id,
         "snapshot_sha256": snapshot_sha256,
@@ -1293,10 +2464,15 @@ def extract_pdf_bytes(
         "authenticity_tier": authenticity_tier,
         "redistribution_clearance": redistribution_clearance,
         "artifact_type": "raw_pdf",
-        "extraction_method": extraction_method,
+        "extraction_method": bundle_method,
         "source_role": source_role,
         "is_historical_unamended_source": is_hist,
         "historical_source_edition": historical_edition,
+        "requested_historical_edition": historical_edition,
+        "verified_historical_lineage": verified_hist,
+        "historical_provenance_status": hist_status,
+        "historical_evidence_source_id": hist_src_id,
+        "historical_evidence_snapshot_sha256": hist_sha,
         "is_synthetic_fixture": is_synthetic,
         "title": None,
         "headings": (),
@@ -1307,13 +2483,10 @@ def extract_pdf_bytes(
         "cmap_corruption_detected": any_corrupt,
         "cmap_suspicion_detected": any_suspect,
         "ocr_required": any_ocr_req,
-        "requires_human_review": needs_review,
-        "extraction_fidelity_score_summary": measured_fidelity_score,
-        "canonical_output_sha256": "0" * 64,
+        "requires_human_review": requires_review,
+        "extraction_fidelity_score_summary": validated_score,
     }
-    temp_bundle = ExtractionBundle(**bundle_dict)
-    digest = _compute_bundle_canonical_hash(temp_bundle.model_dump(mode="json"))
-    return temp_bundle.model_copy(update={"canonical_output_sha256": digest})
+    return _finalize_bundle(bundle_dict)
 
 
 def extract_from_snapshot(
@@ -1321,6 +2494,7 @@ def extract_from_snapshot(
     snapshot_root: Path,
     *,
     historical_edition: str | None = None,
+    historical_evidence: HistoricalSourceEvidence | None = None,
     measured_fidelity_score: float | None = None,
     ocr_text_override: dict[int, str] | None = None,
     allow_synthetic: bool = False,
@@ -1329,11 +2503,18 @@ def extract_from_snapshot(
     """Resolve snapshot path from LegalSource, verify exact bytes once, and extract deterministically."""
     source = LegalSource.model_validate(source.model_dump())
     _validate_synthetic_boundary(source.source_id, source.document_id, allow_synthetic)
+    validated_score = _validate_fidelity_score(measured_fidelity_score)
 
     if source.artifact_type not in ("raw_html", "raw_pdf"):
         raise ExtractionError(
             f"Extraction requires raw_html or raw_pdf snapshot, got {source.artifact_type!r}"
         )
+
+    if historical_evidence is not None and source.attestation_id is not None:
+        if historical_evidence.attestation_id != source.attestation_id:
+            raise SnapshotIntegrityError(
+                "HistoricalSourceEvidence attestation_id mismatches LegalSource attestation_id"
+            )
 
     ext = "html" if source.artifact_type == "raw_html" else "pdf"
     expected_path = compute_snapshot_path(snapshot_root, source.sha256, ext)
@@ -1359,6 +2540,8 @@ def extract_from_snapshot(
             redistribution_clearance=source.redistribution_clearance,
             source_role=source.source_role,
             historical_edition=historical_edition,
+            historical_evidence=historical_evidence,
+            measured_fidelity_score=validated_score,
             allow_synthetic=allow_synthetic,
             max_bytes=max_bytes,
         )
@@ -1373,7 +2556,8 @@ def extract_from_snapshot(
         redistribution_clearance=source.redistribution_clearance,
         source_role=source.source_role,
         historical_edition=historical_edition,
-        measured_fidelity_score=measured_fidelity_score,
+        historical_evidence=historical_evidence,
+        measured_fidelity_score=validated_score,
         ocr_text_override=ocr_text_override,
         allow_synthetic=allow_synthetic,
         max_bytes=max_bytes,
@@ -1386,10 +2570,13 @@ def extract_from_staged_source(
     *,
     document_id: str | None = None,
     historical_edition: str | None = None,
+    historical_evidence: HistoricalSourceEvidence | None = None,
     measured_fidelity_score: float | None = None,
+    ocr_text_override: dict[int, str] | None = None,
     allow_synthetic: bool = False,
 ) -> ExtractionBundle:
     """Resolve an accepted LegalSource from private staging manifest.json and extract it."""
+    validated_score = _validate_fidelity_score(measured_fidelity_score)
     root = _private_root(staging_root)
     sources = _read_records(root / "manifest.json", TypeAdapter(list[LegalSource]))
     source = next((s for s in sources if s.source_id == source_id), None)
@@ -1403,7 +2590,9 @@ def extract_from_staged_source(
         source,
         root,
         historical_edition=historical_edition,
-        measured_fidelity_score=measured_fidelity_score,
+        historical_evidence=historical_evidence,
+        measured_fidelity_score=validated_score,
+        ocr_text_override=ocr_text_override,
         allow_synthetic=allow_synthetic,
     )
 
@@ -1412,12 +2601,118 @@ _BUNDLE_ADAPTER = TypeAdapter(ExtractionBundle)
 _REVIEW_QUEUE_ADAPTER = TypeAdapter(tuple[ReviewQueueItem, ...])
 
 
+def verify_extraction_bundle(bundle: ExtractionBundle) -> ExtractionBundle:
+    """Re-validate bundle schema, internal review invariants, canonical checksum, and JSON round-trip."""
+    try:
+        validated = ExtractionBundle.model_validate(bundle.model_dump())
+    except Exception as exc:
+        raise SnapshotIntegrityError(f"Invalid ExtractionBundle record: {exc}") from exc
+
+    computed = _compute_bundle_canonical_hash(validated.model_dump(mode="json"))
+    if computed != validated.canonical_output_sha256.lower():
+        raise SnapshotIntegrityError(
+            f"ExtractionBundle canonical_output_sha256 mismatch: expected {validated.canonical_output_sha256}, computed {computed}"
+        )
+
+    for item in validated.review_queue:
+        if (
+            item.source_id != validated.source_id
+            or item.document_id != validated.document_id
+            or item.snapshot_sha256.lower() != validated.snapshot_sha256.lower()
+        ):
+            raise SnapshotIntegrityError(
+                f"ReviewQueueItem '{item.review_id}' does not match bundle provenance"
+            )
+
+    has_quarantine_diag = any(d.severity == "quarantine" for d in validated.diagnostics)
+    needs_review = (
+        has_quarantine_diag
+        or validated.cmap_corruption_detected
+        or validated.cmap_suspicion_detected
+        or validated.ocr_required
+        or validated.extraction_method == "ocr"
+        or validated.historical_provenance_status == "unverified_claimed_edition"
+    )
+    if needs_review and not validated.requires_human_review:
+        raise SnapshotIntegrityError(
+            "Bundle has quarantine conditions but requires_human_review is False"
+        )
+    if validated.requires_human_review and not validated.review_queue:
+        raise SnapshotIntegrityError("Bundle requires_human_review=True but review_queue is empty")
+    if not validated.requires_human_review and validated.review_queue:
+        raise SnapshotIntegrityError(
+            "Bundle has review_queue items while requires_human_review is False"
+        )
+
+    if validated.verified_historical_lineage:
+        if (
+            validated.is_synthetic_fixture
+            or not validated.is_historical_unamended_source
+            or validated.historical_provenance_status != "verified_attested_historical"
+            or validated.historical_evidence_source_id != validated.source_id
+            or (validated.historical_evidence_snapshot_sha256 or "").lower()
+            != validated.snapshot_sha256.lower()
+        ):
+            raise SnapshotIntegrityError(
+                "Invalid verified_historical_lineage metadata on ExtractionBundle"
+            )
+
+    # Verify deterministic JSON serialization round-trip
+    raw_json = _BUNDLE_ADAPTER.dump_json(validated)
+    round_tripped = _BUNDLE_ADAPTER.validate_json(raw_json)
+    rt_hash = _compute_bundle_canonical_hash(round_tripped.model_dump(mode="json"))
+    if rt_hash != validated.canonical_output_sha256.lower():
+        raise SnapshotIntegrityError(
+            "ExtractionBundle failed serialization round-trip checksum check"
+        )
+
+    return validated
+
+
+def _read_and_verify_persisted_bundle(path: Path) -> ExtractionBundle:
+    _check_path(path)
+    try:
+        raw_bytes = path.read_bytes()
+        bundle = _BUNDLE_ADAPTER.validate_json(raw_bytes)
+    except Exception as exc:
+        raise SnapshotIntegrityError(
+            f"Malformed persisted extraction bundle {path}: {exc}"
+        ) from exc
+    return verify_extraction_bundle(bundle)
+
+
+def _reconcile_review_sidecar(review_dir: Path, bundle: ExtractionBundle) -> None:
+    """Reconcile review sidecar file under lock to match bundle.review_queue exactly."""
+    review_target = review_dir / f"{bundle.source_id}.review.json"
+    _check_path(review_target)
+    if bundle.review_queue:
+        review_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_path(review_dir, directory=True)
+        expected_bytes = _REVIEW_QUEUE_ADAPTER.dump_json(bundle.review_queue, indent=2) + b"\n"
+        if review_target.exists():
+            try:
+                existing_items = _REVIEW_QUEUE_ADAPTER.validate_json(review_target.read_bytes())
+                if existing_items == bundle.review_queue:
+                    return
+            except Exception:
+                pass
+        with _staged_bytes(review_target, expected_bytes) as staged_review:
+            os.replace(staged_review, review_target)
+        _sync_directory(review_dir)
+    else:
+        if review_target.exists():
+            review_target.unlink()
+            _sync_directory(review_dir)
+
+
 def persist_extraction(staging_root: Path, bundle: ExtractionBundle) -> Path:
     """Atomically store an intermediate ExtractionBundle inside private staging, enforcing isolation.
 
-    Never writes to production `data/official_sources/`.
-    Prevents historical unamended Gazette 712 artifacts from mixing with consolidated sources.
+    Recomputes and verifies canonical_output_sha256, validates existing persisted artifacts,
+    reconciles review sidecars under lock, never silently overwrites previously accepted
+    evidence with different content, and never writes to production `data/official_sources/`.
     """
+    bundle = verify_extraction_bundle(bundle)
     root = _private_root(staging_root)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     extracted_dir = root / "extracted"
@@ -1429,18 +2724,19 @@ def persist_extraction(staging_root: Path, bundle: ExtractionBundle) -> Path:
     _check_path(target)
 
     with _manifest_lock(root):
-        # Enforce historical vs consolidated isolation across all staged extraction bundles
         for existing_file in sorted(extracted_dir.glob("*.extraction.json")):
-            _check_path(existing_file)
-            existing = _BUNDLE_ADAPTER.validate_json(existing_file.read_bytes())
-            if (
-                existing.source_id == bundle.source_id
-                and existing.snapshot_sha256 == bundle.snapshot_sha256
-                and existing.canonical_output_sha256 == bundle.canonical_output_sha256
-                and existing.is_historical_unamended_source == bundle.is_historical_unamended_source
-                and existing.document_id == bundle.document_id
-            ):
-                return existing_file
+            existing = _read_and_verify_persisted_bundle(existing_file)
+            if existing.source_id == bundle.source_id:
+                if existing == bundle and existing_file == target:
+                    # Idempotent retry: reconcile review sidecar before returning success
+                    _reconcile_review_sidecar(review_dir, bundle)
+                    _sync_directory(extracted_dir)
+                    _sync_directory(root)
+                    return existing_file
+                raise SnapshotIntegrityError(
+                    f"Extraction evidence already accepted for source_id '{bundle.source_id}'; "
+                    "cannot silently overwrite with different content."
+                )
 
             if (
                 existing.document_id == bundle.document_id
@@ -1458,28 +2754,41 @@ def persist_extraction(staging_root: Path, bundle: ExtractionBundle) -> Path:
                     f"Historical source isolation violation: snapshot '{bundle.snapshot_sha256}' "
                     "cannot bind both historical unamended and consolidated sources"
                 )
-            if (
-                existing.source_id == bundle.source_id
-                and existing.is_historical_unamended_source != bundle.is_historical_unamended_source
-            ):
-                raise SecurityPolicyViolationError(
-                    f"Historical source isolation violation: source_id '{bundle.source_id}' "
-                    "cannot switch historical/consolidated classification"
-                )
 
-        bundle_bytes = _BUNDLE_ADAPTER.dump_json(bundle, indent=2) + b"\n"
-        with _staged_bytes(target, bundle_bytes) as staged_bundle:
-            os.replace(staged_bundle, target)
-
+        # Publish review sidecar first (with rollback if bundle write fails) so target is never
+        # visible without its authoritative matching review state.
+        review_target = review_dir / f"{bundle.source_id}.review.json"
+        _check_path(review_target)
+        previous_review: bytes | None = (
+            review_target.read_bytes() if review_target.exists() else None
+        )
+        wrote_review = False
         if bundle.review_queue:
             review_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             _check_path(review_dir, directory=True)
-            review_target = review_dir / f"{bundle.source_id}.review.json"
-            _check_path(review_target)
             review_bytes = _REVIEW_QUEUE_ADAPTER.dump_json(bundle.review_queue, indent=2) + b"\n"
             with _staged_bytes(review_target, review_bytes) as staged_review:
                 os.replace(staged_review, review_target)
+            wrote_review = True
+        elif review_target.exists():
+            review_target.unlink()
 
+        bundle_bytes = _BUNDLE_ADAPTER.dump_json(bundle, indent=2) + b"\n"
+        try:
+            with _staged_bytes(target, bundle_bytes) as staged_bundle:
+                os.replace(staged_bundle, target)
+        except OSError:
+            if wrote_review:
+                if previous_review is None:
+                    review_target.unlink(missing_ok=True)
+                else:
+                    with _staged_bytes(review_target, previous_review) as rollback_review:
+                        os.replace(rollback_review, review_target)
+                _sync_directory(review_dir)
+            raise
+
+        if review_dir.exists():
+            _sync_directory(review_dir)
         _sync_directory(extracted_dir)
         _sync_directory(root)
 
