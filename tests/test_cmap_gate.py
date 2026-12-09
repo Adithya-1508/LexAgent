@@ -556,3 +556,119 @@ def test_f08_cmap_excludes_bom_and_compat_ligatures_and_treats_contextual_as_sus
     assert any(
         d.detection_basis == "heuristic_suspicion" and d.severity == "quarantine" for d in diags_ctx
     )
+
+
+def _extract_pdf_fixture(
+    content: bytes, *, overrides: dict[int, str] | None = None
+) -> ExtractionBundle:
+    return extract_pdf_bytes(
+        content,
+        source_id="SYNTHETIC_TEST_ONLY_HANDOFF_PDF",
+        document_id="SYNTHETIC_TEST_ONLY_HANDOFF_PDF_DOC",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+        ocr_text_override=overrides,
+    )
+
+
+def test_pdf_inline_suffix_and_explicit_title_preserve_article_text() -> None:
+    with pymupdf.open() as document:
+        document.new_page().insert_text((50, 72), "Article 1: The employer shall")
+        page = document.new_page()
+        page.insert_text((50, 72), "not deduct AED 1,500.50.")
+        page.insert_text((50, 100), "Article 2 - Payment schedule", fontname="hebo")
+        page.insert_text((50, 120), "Payment is due on 2024-08-31.")
+        inline, titled = _extract_pdf_fixture(document.tobytes()).articles
+    (unstyled,) = _extract_pdf_fixture(
+        _make_pdf_bytes(["Article 1 - The employer shall", "not deduct AED 1,500.50."])
+    ).articles
+    assert unstyled.text == "The employer shall\nnot deduct AED 1,500.50."
+    assert unstyled.review_required
+    assert (inline.text, inline.article_title) == (
+        "The employer shall\nnot deduct AED 1,500.50.",
+        None,
+    )
+    assert (inline.page_start, inline.page_end) == (1, 2)
+    assert inline.review_reasons == ("AMBIGUOUS_ARTICLE_HEADING_TEXT",)
+    assert (titled.article_title, titled.text) == (
+        "Payment schedule",
+        "Payment is due on 2024-08-31.",
+    )
+    assert not titled.review_required
+
+
+def test_pdf_page_diagnostic_is_shared_without_duplicate_review_work() -> None:
+    scan = _make_pdf_bytes([], add_image_page=True)
+    overrides = {1: "Article 1\nOne.\nArticle 2\nTwo."}
+    bundle = _extract_pdf_fixture(scan, overrides=overrides)
+    assert [a.extraction_method for a in bundle.articles] == ["ocr", "ocr"]
+    assert all(a.review_reasons == ("OCR_USED_REVIEW_REQUIRED",) for a in bundle.articles)
+    assert bundle.diagnostics == bundle.pages[0].diagnostics
+    (item,) = bundle.review_queue
+    assert item.page_number == 1 and item.segment_id is None and item.extraction_method == "ocr"
+    assert (
+        item.review_id == _extract_pdf_fixture(scan, overrides=overrides).review_queue[0].review_id
+    )
+
+
+def test_pdf_article_span_carries_unresolved_intermediate_page() -> None:
+    with pymupdf.open() as document:
+        document.new_page().insert_text((50, 72), "Article 1\nThe employer shall")
+        document.new_page().draw_rect(pymupdf.Rect(30, 30, 100, 100))
+        document.new_page().insert_text((50, 72), "not deduct AED 1,500.50.\nArticle 2\nNext.")
+        bundle = _extract_pdf_fixture(document.tobytes())
+    span, following = bundle.articles
+    assert (span.page_start, span.page_end) == (1, 3)
+    assert span.review_required and "OCR_REQUIRED" in span.review_reasons
+    assert span.text == "The employer shall\nnot deduct AED 1,500.50."
+    assert not following.review_required
+    (page_item,) = bundle.review_queue
+    assert page_item.page_number == 2 and page_item.diagnostic_codes == ("OCR_REQUIRED",)
+
+
+@pytest.mark.parametrize("invisible", ["\u200b", "\ufeff\u2060", " \t\u200e\u0651"])
+def test_ocr_override_respects_actual_usable_text(invisible: str) -> None:
+    scan = _make_inline_image_pdf_bytes()
+    missing = _extract_pdf_fixture(scan, overrides={1: invisible})
+    assert missing.pages[0].ocr_required
+    assert missing.extraction_method == "pdf_text"
+    assert "OCR_OVERRIDE_BLANK" in {d.code for d in missing.pages[0].diagnostics}
+
+    with_text = _extract_pdf_fixture(
+        _make_pdf_bytes(["Article 1\nIntact text."]), overrides={1: invisible}
+    )
+    assert not with_text.pages[0].ocr_required
+    assert with_text.articles[0].text == "Intact text."
+    assert not with_text.requires_human_review
+    assert any(d.code == "OCR_OVERRIDE_BLANK" for d in with_text.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("glyph", "code"),
+    [
+        ("\ue000", "CMAP_PUA_GLYPH"),
+        ("\uf8ff", "CMAP_PUA_GLYPH"),
+        ("\U000f0000", "CMAP_PUA_GLYPH"),
+        ("\U000ffffd", "CMAP_PUA_GLYPH"),
+        ("\U00100000", "CMAP_PUA_GLYPH"),
+        ("\U0010fffd", "CMAP_PUA_GLYPH"),
+        ("\ufdd0", "CMAP_NONCHARACTER"),
+        ("\uffff", "CMAP_NONCHARACTER"),
+        ("\ufffd", "CMAP_REPLACEMENT_CHAR"),
+        ("\U000ffffe", "CMAP_NONCHARACTER"),
+        ("\U0010ffff", "CMAP_NONCHARACTER"),
+    ],
+)
+def test_pdf_unicode_observation_classifies_exact_ranges(glyph: str, code: str) -> None:
+    from uae_lexagent.corpus.extractor import analyze_pdf_page_cmap
+
+    corrupt, suspect, ocr_required, diagnostics = analyze_pdf_page_cmap(
+        1, f"Article 1\nText. {glyph}", language="en"
+    )
+    assert not corrupt and suspect and not ocr_required
+    assert [(d.code, d.detection_basis, d.severity) for d in diagnostics] == [
+        (code, "direct_observation", "quarantine")
+    ]

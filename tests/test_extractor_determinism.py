@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from uae_lexagent.corpus.extractor import (
     ExtractionError,
     extract_from_snapshot,
     extract_html_bytes,
+    parse_article_identifier,
     persist_extraction,
     report_gazette_712_blocker,
 )
@@ -878,7 +880,7 @@ def test_f12_historical_provenance_requires_bound_evidence_and_keeps_claims_unre
     assert syn_hist.historical_provenance_status == "synthetic_test_only"
     assert syn_hist.verified_historical_lineage is False
 
-    # Accepted HistoricalSourceEvidence must match exact source_id, document_id, and snapshot_sha256
+    # A historical claim must match the exact identity and bytes, even while unresolved.
     hist_bytes = _SAMPLE_AR_STATUTE_HTML.replace(b"(6)", b"(6) historical")
     hist_sha = hashlib.sha256(hist_bytes).hexdigest()
     mismatched_ev = HistoricalSourceEvidence(
@@ -902,7 +904,7 @@ def test_f12_historical_provenance_requires_bound_evidence_and_keeps_claims_unre
             historical_evidence=mismatched_ev,
         )
 
-    valid_ev = HistoricalSourceEvidence(
+    bound_claim = HistoricalSourceEvidence(
         source_id="SRC_F12_REAL",
         document_id="DOC_F12_REAL",
         snapshot_sha256=hist_sha,
@@ -910,7 +912,7 @@ def test_f12_historical_provenance_requires_bound_evidence_and_keeps_claims_unre
         authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
         evidence_ref="gazette/712/page4.pdf",
     )
-    verified_hist = extract_html_bytes(
+    claimed_hist = extract_html_bytes(
         hist_bytes,
         source_id="SRC_F12_REAL",
         document_id="DOC_F12_REAL",
@@ -919,9 +921,214 @@ def test_f12_historical_provenance_requires_bound_evidence_and_keeps_claims_unre
         authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
         redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
         historical_edition="gazette_712_2021_original",
-        historical_evidence=valid_ev,
+        historical_evidence=bound_claim,
     )
-    assert verified_hist.verified_historical_lineage is True
-    assert verified_hist.historical_provenance_status == "verified_attested_historical"
-    assert verified_hist.historical_evidence_source_id == "SRC_F12_REAL"
-    assert verified_hist.historical_evidence_snapshot_sha256 == hist_sha
+    assert claimed_hist.verified_historical_lineage is False
+    assert claimed_hist.historical_provenance_status == "unverified_claimed_edition"
+    assert claimed_hist.historical_evidence_source_id == "SRC_F12_REAL"
+    assert claimed_hist.historical_evidence_snapshot_sha256 == hist_sha
+    assert claimed_hist.requires_human_review is True
+
+    claim_stage = tmp_path / "matching-claim"
+    persist_extraction(claim_stage, claimed_hist)
+    assert report_gazette_712_blocker(claim_stage).acquired is False
+
+
+def _extract_html_fixture(markup: str) -> ExtractionBundle:
+    return extract_html_bytes(
+        f"<main>{markup}</main>".encode("utf-8"),
+        source_id="SYNTHETIC_TEST_ONLY_HANDOFF",
+        document_id="SYNTHETIC_TEST_ONLY_HANDOFF_DOC",
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+
+
+def test_visible_dom_segments_exclude_comments_and_keep_headings_and_wrapped_subclauses() -> None:
+    bundle = _extract_html_fixture(
+        '<section data-article="1"><h2>Article 1</h2>'
+        "<p>shall <!-- editorial marker -->not apply.</p>"
+        "<h3>Exceptions for apprentices</h3>"
+        '<ol start="8"><li>Before<div><section><ol><li data-subclause="(أ)">'
+        "First subclause.</li><li><p>(b) Second subclause.</p></li></ol></section></div>After.</li></ol>"
+        "<p>Ends on 2024-08-31.</p></section>"
+    )
+    article = bundle.articles[0]
+    assert article.text == (
+        "shall not apply.\nExceptions for apprentices\nBefore\n"
+        "First subclause.\n(b) Second subclause.\nAfter.\nEnds on 2024-08-31."
+    )
+    assert [
+        (c.clause_number, c.subclause_number, c.text) for c in article.clauses if c.clause_number
+    ] == [
+        ("8", None, "Before"),
+        ("8", "أ", "First subclause."),
+        ("8", "b", "(b) Second subclause."),
+        ("8", None, "After."),
+    ]
+    assert not bundle.requires_human_review
+
+    heading_layout = _extract_html_fixture(
+        "<h2>Article 1</h2><p>General rule.</p><h3>Exceptions</h3><p>No deduction applies.</p>"
+    )
+    assert heading_layout.articles[0].text == "General rule.\nExceptions\nNo deduction applies."
+    assert not heading_layout.requires_human_review
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer", "quarantined"),
+    [
+        ("<blockquote>", "</blockquote>", False),
+        ("<div><blockquote><section>", "</section></blockquote></div>", False),
+        ("<details><div>", "</div></details>", True),
+    ],
+)
+def test_explicit_boundaries_inside_wrappers_keep_their_own_text(
+    opener: str, closer: str, quarantined: bool
+) -> None:
+    bundle = _extract_html_fixture(
+        "<h2>Article 1</h2><p>One.</p>"
+        + opener
+        + '<section data-article="2"><p>Article two text.</p></section>'
+        + closer
+        + "<h2>Article 3</h2><p>Three.</p>"
+    )
+    assert [(a.article_number, a.text) for a in bundle.articles] == [
+        ("1", "One."),
+        ("2", "Article two text."),
+        ("3", "Three."),
+    ]
+    assert len({a.source_locator for a in bundle.articles}) == 3
+    assert bundle.requires_human_review is quarantined
+
+    malformed = _extract_html_fixture(
+        '<h2>Article 1</h2><p>One.</p><blockquote><section data-article="terms">'
+        "<p>Unresolved provision.</p></section></blockquote><h2>Article 3</h2><p>Three.</p>"
+    )
+    assert [(a.article_number, a.text) for a in malformed.articles] == [
+        ("1", "One."),
+        ("3", "Three."),
+    ]
+    assert any(d.code == "INVALID_ARTICLE_IDENTIFIER" for d in malformed.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("(۱۲)(٢)(a)", "12(2)(a)"),
+        ("51(۲) bis", "51(2) bis"),
+        ("١٢ مكرر (۲)", "12 مكرر (2)"),
+        ("12 ter", "12 ter"),
+        ("(12", None),
+        ("12)", None),
+        ("(١٢))", None),
+        ("12 bis ter", None),
+        ("12 bis(2) quater", None),
+        ("0", None),
+        ("12(1)(2)(3)", None),
+    ],
+)
+def test_statutory_identifier_grammar(raw: str, expected: str | None) -> None:
+    assert parse_article_identifier(raw) == expected
+
+
+def test_conflicting_or_invalid_clause_and_article_metadata_are_quarantined() -> None:
+    bundle = _extract_html_fixture(
+        '<section data-article="1"><h2>Article (1</h2>'
+        '<ol><li data-clause="terms">Invalid label.</li>'
+        '<li data-clause="(۲)">(3) Disputed label.</li></ol>'
+        '<p data-clause="terms">Invalid paragraph label.</p></section>'
+    )
+    article = bundle.articles[0]
+    assert [c.clause_number for c in article.clauses] == [None, "2", None]
+    assert [c.text for c in article.clauses] == [
+        "Invalid label.",
+        "(3) Disputed label.",
+        "Invalid paragraph label.",
+    ]
+    assert article.review_required
+    assert {"AMBIGUOUS_ARTICLE_STRUCTURE", "INVALID_CLAUSE_IDENTIFIER"} <= set(
+        article.review_reasons
+    )
+    assert sum(d.code == "INVALID_CLAUSE_IDENTIFIER" for d in bundle.diagnostics) == 3
+
+
+def test_persist_retry_reconfirms_review_directory_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uae_lexagent.corpus import extractor
+
+    bundle = _extract_html_fixture('<section data-article="1"><ul><li>Item</li></ul></section>')
+    seen = []
+    review_failure = True
+
+    def sync(path: Path) -> None:
+        seen.append(path)
+        if path.name == "review_queue" and review_failure:
+            raise OSError("review directory sync failed")
+
+    monkeypatch.setattr(extractor, "_sync_directory", sync)
+    for _ in range(2):
+        with pytest.raises(OSError, match="review directory sync failed"):
+            persist_extraction(tmp_path, bundle)
+    (accepted_file,) = (tmp_path / "extracted").glob("*.json")
+    accepted_bytes = accepted_file.read_bytes()
+
+    review_failure = False
+    seen.clear()
+    assert persist_extraction(tmp_path, bundle) == accepted_file
+    assert seen == [tmp_path / "review_queue", tmp_path / "extracted", tmp_path]
+    assert accepted_file.read_bytes() == accepted_bytes
+
+
+def test_persist_legacy_bundle_checksum_and_schema_policy(tmp_path: Path) -> None:
+    # Generated by the committed 3c74f0e extractor using its version 1 serializer and checksum.
+    fixture = Path(__file__).with_name("fixtures") / "extraction_intermediate_v1.json"
+    legacy_bytes = fixture.read_bytes()
+    old = json.loads(legacy_bytes)
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    legacy_path = extracted / f"{old['source_id']}.{old['snapshot_sha256'][:12]}.extraction.json"
+    legacy_path.write_bytes(legacy_bytes)
+
+    unrelated = _extract_html_fixture("<h2>Article 1</h2><p>Other snapshot.</p>")
+    current_path = persist_extraction(tmp_path, unrelated)
+    assert current_path.is_file()
+    assert legacy_path.read_bytes() == legacy_bytes
+    current_bytes = current_path.read_bytes()
+    current_payload = json.loads(current_bytes)
+    current_payload.pop("title")
+    current_path.write_text(json.dumps(current_payload), encoding="utf-8")
+    with pytest.raises(
+        SnapshotIntegrityError, match="Persisted extraction canonical_output_sha256"
+    ):
+        persist_extraction(tmp_path, unrelated)
+    current_path.write_bytes(current_bytes)
+
+    same_source = extract_html_bytes(
+        b"<main><h2>Article 1</h2><p>Synthetic legacy extraction.</p></main>",
+        source_id=old["source_id"],
+        document_id=old["document_id"],
+        language="en",
+        is_authoritative=False,
+        authenticity_tier=AuthenticityTier.OPERATOR_ATTESTED_ONLY,
+        redistribution_clearance=RedistributionClearance.PENDING_REVIEW,
+        allow_synthetic=True,
+    )
+    assert same_source.snapshot_sha256 == old["snapshot_sha256"]
+    with pytest.raises(SnapshotIntegrityError, match="valid legacy extraction"):
+        persist_extraction(tmp_path, same_source)
+    assert persist_extraction(tmp_path / "fresh", same_source).is_file()
+
+    legacy_path.write_text(json.dumps({**old, "title": "Changed"}), encoding="utf-8")
+    with pytest.raises(
+        SnapshotIntegrityError, match="Legacy extraction canonical_output_sha256 mismatch"
+    ):
+        persist_extraction(tmp_path, unrelated)
+
+    legacy_path.write_text(json.dumps({**old, "schema_version": "future"}), encoding="utf-8")
+    with pytest.raises(SnapshotIntegrityError, match="Unsupported persisted extraction schema"):
+        persist_extraction(tmp_path, unrelated)
