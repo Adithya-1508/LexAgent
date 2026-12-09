@@ -1,0 +1,56 @@
+{
+  "schema_version": "5.2.2-intermediate.1",
+  "document_id": "SYNTHETIC_TEST_ONLY_LEGACY_DOCUMENT",
+  "source_id": "SYNTHETIC_TEST_ONLY_LEGACY_EXTRACTION",
+  "snapshot_sha256": "93db88d227315582816adf058eee7dea51f095a9fbd08c6b67b28cca55e2bee9",
+  "language": "en",
+  "is_authoritative": false,
+  "authenticity_tier": "OPERATOR_ATTESTED_ONLY",
+  "redistribution_clearance": "pending_review",
+  "artifact_type": "raw_html",
+  "extraction_method": "html_dom",
+  "source_role": "extraction_primary",
+  "is_historical_unamended_source": false,
+  "historical_source_edition": null,
+  "is_synthetic_fixture": true,
+  "title": null,
+  "headings": [],
+  "articles": [
+    {
+      "article_number": "1",
+      "article_title": null,
+      "text": "Synthetic legacy extraction.",
+      "normalized_text": "Synthetic legacy extraction.",
+      "clauses": [
+        {
+          "clause_number": null,
+          "subclause_number": null,
+          "text": "Synthetic legacy extraction.",
+          "normalized_text": "Synthetic legacy extraction.",
+          "source_locator": "h2[article=1]#1/p",
+          "page_number": null
+        }
+      ],
+      "source_locator": "h2[article=1]#1",
+      "page_start": null,
+      "page_end": null,
+      "extraction_method": "html_dom",
+      "cmap_corruption_detected": false,
+      "cmap_suspicion_detected": false,
+      "extraction_fidelity_score": null,
+      "human_verification_status": "unreviewed",
+      "review_required": false,
+      "review_reasons": [],
+      "publication_eligibility": "UNREVIEWED_STAGED"
+    }
+  ],
+  "pages": [],
+  "diagnostics": [],
+  "review_queue": [],
+  "cmap_corruption_detected": false,
+  "cmap_suspicion_detected": false,
+  "ocr_required": false,
+  "requires_human_review": false,
+  "extraction_fidelity_score_summary": null,
+  "canonical_output_sha256": "33bbe4ad8634e593cb847dbee3fcf83096537c9bb6eeb69b84b4616fb84877a1"
+}
